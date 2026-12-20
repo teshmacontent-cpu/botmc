@@ -74,11 +74,19 @@ async function connect(e) {
     e.afk = setInterval(() => {
       try { e.bot.swingArm('right'); } catch {}
     }, 20000);
+    // arm swings alone did not stop the server's idle kick, so also run a harmless
+    // command and switch hotbar slots. Chat/commands reset the idle timer on vanilla.
+    let slot = 0;
+    e.afk2 = setInterval(() => {
+      try { e.bot.setQuickBarSlot(slot = (slot + 1) % 9); } catch {}
+      try { e.bot.chat('/list'); } catch {}
+    }, 120000);
   });
   e.bot.on('kicked', reason => { e.lastError = 'Kicked: ' + String(reason).slice(0, 200); });
   e.bot.on('error', err => { e.lastError = err.message; });
   e.bot.once('end', () => {
     clearInterval(e.afk);
+    clearInterval(e.afk2);
     clearTimeout(e.stable);
     e.bot = null;
     scheduleReconnect(e);
@@ -97,6 +105,7 @@ function stop(e) {
   e.stopped = true;
   clearTimeout(e.timer);
   clearInterval(e.afk);
+  clearInterval(e.afk2);
   clearTimeout(e.stable);
   try { e.bot && e.bot.quit(); } catch {}
   bots.delete(e.id);
@@ -121,7 +130,7 @@ app.set('trust proxy', 1);
 app.use(express.json({ limit: '2kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 // serve the page even if index.html was uploaded outside the public folder
-app.get('/version', (req, res) => res.send('afk-bots v4 running'));
+app.get('/version', (req, res) => res.send('afk-bots v5 running'));
 app.get('/', (req, res) => {
   const f = [path.join(__dirname, 'public', 'index.html'), path.join(__dirname, 'index.html')].find(fs.existsSync);
   if (!f) return res.status(500).send('index.html is missing. Upload the public folder (with index.html inside) next to server.js.');
