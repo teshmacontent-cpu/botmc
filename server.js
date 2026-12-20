@@ -10,7 +10,9 @@ const path = require('path');
 const PORT = process.env.PORT || process.env.SERVER_PORT || 3000;
 const MAX_BOTS_PER_OWNER = 1;   // raise if you want
 const MAX_BOTS_TOTAL = 5;
-const DATA_FILE = './bots.json';
+// If a volume is mounted at /data (see README) bots are saved there and survive restarts.
+const DATA_DIR = process.env.DATA_DIR || (fs.existsSync('/data') ? '/data' : '.');
+const DATA_FILE = path.join(DATA_DIR, 'bots.json');
 
 const bots = new Map(); // id -> entry
 
@@ -38,7 +40,10 @@ async function assertPublic(host) {
 function save() {
   const out = [...bots.values()].map(({ id, owner, host, port, username, createdAt }) =>
     ({ id, owner, host, port, username, createdAt }));
-  fs.writeFileSync(DATA_FILE, JSON.stringify(out, null, 2));
+  try {
+    fs.writeFileSync(DATA_FILE + '.tmp', JSON.stringify(out, null, 2));
+    fs.renameSync(DATA_FILE + '.tmp', DATA_FILE);
+  } catch (err) { console.error('Could not save bots:', err.message); }
 }
 
 // ---------- bot lifecycle ----------
@@ -60,11 +65,18 @@ async function connect(e) {
     return scheduleReconnect(e);
   }
 
+  // watchdog: a hung connection attempt (e.g. server mid-restart) gets cut and retried
+  clearTimeout(e.watchdog);
+  e.watchdog = setTimeout(() => {
+    if (e.status === 'connecting') { try { e.bot && e.bot.end(); } catch {} }
+  }, 45000);
+
   // no physics = the bot never sends movement packets (some servers kick with
   // "Invalid move player packet received"). It just stands still.
   e.bot.once('login', () => { e.bot.physicsEnabled = false; });
 
   e.bot.once('spawn', () => {
+    clearTimeout(e.watchdog);
     e.status = 'online';
     e.since = Date.now();
     e.lastError = null;
@@ -88,6 +100,7 @@ async function connect(e) {
     clearInterval(e.afk);
     clearInterval(e.afk2);
     clearTimeout(e.stable);
+    clearTimeout(e.watchdog);
     e.bot = null;
     scheduleReconnect(e);
   });
@@ -97,7 +110,7 @@ function scheduleReconnect(e) {
   if (e.stopped) return;
   e.status = 'reconnecting';
   e.attempts++;
-  const delay = Math.min(5000 * 2 ** Math.min(e.attempts, 6), 300000); // 10s .. 5min
+  const delay = Math.min(5000 + e.attempts * 5000, 60000) + Math.random() * 3000; // 10s .. 60s
   e.timer = setTimeout(() => connect(e), delay);
 }
 
@@ -107,6 +120,7 @@ function stop(e) {
   clearInterval(e.afk);
   clearInterval(e.afk2);
   clearTimeout(e.stable);
+  clearTimeout(e.watchdog);
   try { e.bot && e.bot.quit(); } catch {}
   bots.delete(e.id);
   save();
@@ -130,7 +144,7 @@ app.set('trust proxy', 1);
 app.use(express.json({ limit: '2kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 // serve the page even if index.html was uploaded outside the public folder
-app.get('/version', (req, res) => res.send('afk-bots v5 running'));
+app.get('/version', (req, res) => res.send('afk-bots v7 running. Saving bots to: ' + DATA_FILE + (DATA_DIR === '.' ? ' (NOT persistent: add a volume)' : ' (persistent)')));
 app.get('/', (req, res) => {
   const f = [path.join(__dirname, 'public', 'index.html'), path.join(__dirname, 'index.html')].find(fs.existsSync);
   if (!f) return res.status(500).send('index.html is missing. Upload the public folder (with index.html inside) next to server.js.');
@@ -179,7 +193,8 @@ app.delete('/api/bots/:id', owner, (req, res) => {
 
 // ---------- restore bots after restart ----------
 try {
-  JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')).forEach(addBot);
+  JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')).forEach((b, i) => setTimeout(() => addBot(b), i * 3000));
+  console.log('Restoring saved bots from ' + DATA_FILE);
 } catch {}
 
 app.listen(PORT, '0.0.0.0', () => console.log('Running on http://localhost:' + PORT));
