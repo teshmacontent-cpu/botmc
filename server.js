@@ -60,24 +60,26 @@ async function connect(e) {
     return scheduleReconnect(e);
   }
 
+  // no physics = the bot never sends movement packets (some servers kick with
+  // "Invalid move player packet received"). It just stands still.
+  e.bot.once('login', () => { e.bot.physicsEnabled = false; });
+
   e.bot.once('spawn', () => {
     e.status = 'online';
     e.since = Date.now();
-    e.attempts = 0;
     e.lastError = null;
-    // tiny movements so the server does not kick for inactivity
+    // only count the connection as stable after 60s online (avoids fast kick loops)
+    e.stable = setTimeout(() => { e.attempts = 0; }, 60000);
+    // arm swing every 20s counts as activity, so the idle-kick never fires
     e.afk = setInterval(() => {
-      try {
-        e.bot.look(Math.random() * Math.PI * 2, 0, true);
-        e.bot.setControlState('jump', true);
-        setTimeout(() => e.bot && e.bot.setControlState('jump', false), 300);
-      } catch {}
-    }, 25000);
+      try { e.bot.swingArm('right'); } catch {}
+    }, 20000);
   });
   e.bot.on('kicked', reason => { e.lastError = 'Kicked: ' + String(reason).slice(0, 200); });
   e.bot.on('error', err => { e.lastError = err.message; });
   e.bot.once('end', () => {
     clearInterval(e.afk);
+    clearTimeout(e.stable);
     e.bot = null;
     scheduleReconnect(e);
   });
@@ -95,6 +97,7 @@ function stop(e) {
   e.stopped = true;
   clearTimeout(e.timer);
   clearInterval(e.afk);
+  clearTimeout(e.stable);
   try { e.bot && e.bot.quit(); } catch {}
   bots.delete(e.id);
   save();
@@ -118,7 +121,7 @@ app.set('trust proxy', 1);
 app.use(express.json({ limit: '2kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 // serve the page even if index.html was uploaded outside the public folder
-app.get('/version', (req, res) => res.send('afk-bots v3 running'));
+app.get('/version', (req, res) => res.send('afk-bots v4 running'));
 app.get('/', (req, res) => {
   const f = [path.join(__dirname, 'public', 'index.html'), path.join(__dirname, 'index.html')].find(fs.existsSync);
   if (!f) return res.status(500).send('index.html is missing. Upload the public folder (with index.html inside) next to server.js.');
