@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Keep a bot on your Minecraft server</title>
+<style>
+  :root { --bg:#1f2a1c; --panel:#2b3827; --ink:#eef3e6; --muted:#a9b8a0; --accent:#6fcf4a; --accent-ink:#10200a; --bad:#ff8a7a; --line:#3d4d38; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; background:var(--bg); color:var(--ink); font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; display:grid; place-items:start center; padding:48px 16px; }
+  main { width:100%; max-width:480px; }
+  h1 { font-size:28px; line-height:1.2; margin:0 0 8px; letter-spacing:-.01em; }
+  p.lead { color:var(--muted); margin:0 0 28px; }
+  form { background:var(--panel); border:2px solid var(--line); padding:20px; display:grid; gap:14px; }
+  .row { display:grid; grid-template-columns:1fr 110px; gap:10px; }
+  label { display:grid; gap:6px; font-size:14px; color:var(--muted); }
+  input { font:inherit; color:var(--ink); background:#1a2417; border:2px solid var(--line); padding:10px 12px; border-radius:0; }
+  input:focus-visible, button:focus-visible { outline:3px solid var(--accent); outline-offset:2px; }
+  button { font:inherit; font-weight:700; cursor:pointer; border:0; padding:12px; background:var(--accent); color:var(--accent-ink); box-shadow:inset 0 -4px 0 rgba(0,0,0,.25); }
+  button:disabled { opacity:.6; cursor:wait; }
+  button.stop { background:transparent; color:var(--ink); border:2px solid var(--line); box-shadow:none; padding:6px 12px; }
+  #msg { min-height:22px; margin:12px 0 0; color:var(--bad); font-size:14px; }
+  #list { margin-top:24px; display:grid; gap:10px; }
+  .bot { background:var(--panel); border:2px solid var(--line); padding:14px 16px; display:flex; align-items:center; justify-content:space-between; gap:12px; }
+  .bot b { display:block; word-break:break-all; }
+  .bot small { color:var(--muted); display:block; }
+  .dot { display:inline-block; width:10px; height:10px; margin-right:8px; background:#888; }
+  .online .dot { background:var(--accent); } .reconnecting .dot, .connecting .dot { background:#f0c24b; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Keep a bot on your Minecraft server, 24/7</h1>
+  <p class="lead">Enter your Java server's address and port. A bot joins and stays online, and rejoins if it gets disconnected.</p>
+
+  <form id="f">
+    <div class="row">
+      <label>Server IP or domain <input id="host" placeholder="play.example.com" required autocomplete="off"></label>
+      <label>Port <input id="port" type="number" value="25565" min="1" max="65535" required></label>
+    </div>
+    <button id="go">Start bot</button>
+  </form>
+  <p id="msg" role="alert"></p>
+  <section id="list" aria-live="polite"></section>
+  <p class="lead" style="margin-top:28px;font-size:14px">Only join servers you own or have permission to use bots on. Servers must allow offline-mode (non-premium) players.</p>
+</main>
+
+<script>
+  let token = localStorage.getItem('owner');
+  if (!token) { token = crypto.randomUUID() + crypto.randomUUID().slice(0, 8); localStorage.setItem('owner', token); }
+  const H = { 'Content-Type': 'application/json', 'x-owner': token };
+  const $ = id => document.getElementById(id);
+  const labels = { online:'Online', connecting:'Connecting…', reconnecting:'Reconnecting…' };
+
+  async function refresh() {
+    try {
+      const bots = await (await fetch('/api/bots', { headers: H })).json();
+      const list = $('list'); list.replaceChildren();
+      for (const b of bots) {
+        const el = document.createElement('div'); el.className = 'bot ' + b.status;
+        const info = document.createElement('div');
+        const name = document.createElement('b'); name.textContent = b.host + ':' + b.port;
+        const st = document.createElement('small');
+        const dot = document.createElement('span'); dot.className = 'dot';
+        st.append(dot, (labels[b.status] || b.status) + ' as ' + b.username);
+        info.append(name, st);
+        if (b.lastError && b.status !== 'online') {
+          const er = document.createElement('small'); er.textContent = b.lastError; info.append(er);
+        }
+        const stop = document.createElement('button'); stop.className = 'stop'; stop.textContent = 'Stop bot';
+        stop.onclick = async () => { await fetch('/api/bots/' + b.id, { method:'DELETE', headers:H }); refresh(); };
+        el.append(info, stop); list.append(el);
+      }
+    } catch {}
+  }
+
+  $('f').onsubmit = async e => {
+    e.preventDefault(); $('msg').textContent = ''; $('go').disabled = true;
+    const r = await fetch('/api/bots', { method:'POST', headers:H, body:JSON.stringify({ host:$('host').value, port:$('port').value }) });
+    const d = await r.json();
+    if (!r.ok) $('msg').textContent = d.error;
+    $('go').disabled = false; refresh();
+  };
+  refresh(); setInterval(refresh, 5000);
+</script>
+</body>
+</html>
