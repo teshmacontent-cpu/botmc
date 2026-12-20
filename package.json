@@ -1,0 +1,13 @@
+{
+  "name": "afk-bots",
+  "version": "1.0.0",
+  "description": "Keep a Minecraft Java bot online 24/7 by entering a server IP and port",
+  "main": "server.js",
+  "scripts": { "start": "npm install && node server.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": {
+    "express": "^4.19.2",
+    "express-rate-limit": "^7.4.0",
+    "mineflayer": "^4.23.0"
+  }
+}
