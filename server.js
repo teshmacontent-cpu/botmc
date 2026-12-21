@@ -6,6 +6,20 @@ const net = require('net');
 const fs = require('fs');
 const crypto = require('crypto');
 const path = require('path');
+const pino = require('pino');
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason } = require('@whiskeysockets/baileys');
+
+// ---------- configuration: set these values as environment variables on Suga Cloud ----------
+// Minecraft hosts/ports are still entered per bot in the dashboard; these are defaults/documentation.
+const CONFIG = {
+  MC_HOST: process.env.MC_HOST || 'YOUR_MINECRAFT_SERVER_IP',
+  MC_PORT: Number(process.env.MC_PORT || 25565),
+  MC_VERSION: process.env.MC_VERSION || '', // blank = Mineflayer auto-detects
+  BOT_USERNAME: process.env.BOT_USERNAME || 'bsrealm',
+  WHATSAPP_GROUP_JID: process.env.WHATSAPP_GROUP_JID || 'YOUR_GROUP_JID@g.us',
+  WHATSAPP_PHONE_NUMBER: String(process.env.WHATSAPP_PHONE_NUMBER || '').replace(/\D/g, ''), // country code + number, digits only
+  WHATSAPP_AUTH_DIR: process.env.WHATSAPP_AUTH_DIR || path.join(process.env.DATA_DIR || (fs.existsSync('/data') ? '/data' : '.'), 'auth_info_baileys'),
+};
 
 const PORT = process.env.PORT || process.env.SERVER_PORT || 3000;
 const MAX_BOTS_PER_OWNER = 1;   // raise if you want
@@ -13,6 +27,27 @@ const MAX_BOTS_TOTAL = 5;
 // If a volume is mounted at /data (see README) bots are saved there and survive restarts.
 const DATA_DIR = process.env.DATA_DIR || (fs.existsSync('/data') ? '/data' : '.');
 const DATA_FILE = path.join(DATA_DIR, 'bots.json');
+const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
+const ADMIN_FILE = path.join(DATA_DIR, 'admin_auth.json');
+fs.mkdirSync(DATA_DIR, { recursive: true });
+
+// Dashboard settings override environment defaults and persist across restarts.
+try {
+  const saved = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
+  for (const key of ['MC_HOST', 'MC_PORT', 'MC_VERSION', 'BOT_USERNAME', 'WHATSAPP_GROUP_JID', 'WHATSAPP_PHONE_NUMBER']) {
+    if (saved[key] !== undefined) CONFIG[key] = key === 'MC_PORT' ? Number(saved[key]) : key === 'WHATSAPP_PHONE_NUMBER' ? String(saved[key]).replace(/\D/g, '') : saved[key];
+  }
+} catch {}
+
+function saveSettings() {
+  const safe = {
+    MC_HOST: CONFIG.MC_HOST, MC_PORT: CONFIG.MC_PORT, MC_VERSION: CONFIG.MC_VERSION,
+    BOT_USERNAME: CONFIG.BOT_USERNAME, WHATSAPP_GROUP_JID: CONFIG.WHATSAPP_GROUP_JID,
+    WHATSAPP_PHONE_NUMBER: CONFIG.WHATSAPP_PHONE_NUMBER
+  };
+  fs.writeFileSync(SETTINGS_FILE + '.tmp', JSON.stringify(safe, null, 2));
+  fs.renameSync(SETTINGS_FILE + '.tmp', SETTINGS_FILE);
+}
 
 // never let one bad packet or bug crash the whole site
 process.on('uncaughtException', err => console.error('Uncaught:', err && err.message));
@@ -42,7 +77,7 @@ async function assertPublic(host) {
 
 // ---------- persistence ----------
 function save() {
-  const out = [...bots.values()].map(({ id, owner, host, port, username, createdAt, mode }) =>
+  const out = [...bots.values()].map(({ id, owner, host, port, username, createdAt, mode, target }) =>
     ({ id, owner, host, port, username, createdAt, mode, target }));
   try {
     fs.writeFileSync(DATA_FILE + '.tmp', JSON.stringify(out, null, 2));
@@ -64,6 +99,7 @@ async function connect(e) {
       hideErrors: true,
       checkTimeoutInterval: 60000,
       viewDistance: 'tiny',   // load as few chunks as possible (saves memory on small hosts)
+      ...(CONFIG.MC_VERSION ? { version: CONFIG.MC_VERSION } : {}),
     });
   } catch (err) {
     e.lastError = err.message;
@@ -83,6 +119,8 @@ async function connect(e) {
   e.bot.once('spawn', () => {
     clearTimeout(e.watchdog);
     e.status = 'online';
+    e.wasOnline = true;
+    notifyWhatsApp(`🟢 Minecraft server online\n${e.host}:${e.port} · bot ${e.username}`);
     e.since = Date.now();
     e.lastError = null;
     // only count the connection as stable after 60s online (avoids fast kick loops)
@@ -106,7 +144,21 @@ async function connect(e) {
     }
   });
   e.bot.on('error', err => { e.lastError = err.message; });
+  e.bot.on('playerJoined', player => {
+    if (player && player.username && player.username !== e.username) {
+      notifyWhatsApp(`👋 ${player.username} joined ${e.host}:${e.port}`);
+    }
+  });
+  e.bot.on('playerLeft', player => {
+    if (player && player.username && player.username !== e.username) {
+      notifyWhatsApp(`🚪 ${player.username} left ${e.host}:${e.port}`);
+    }
+  });
   e.bot.once('end', () => {
+    if (e.wasOnline) {
+      notifyWhatsApp(`🔴 Minecraft server offline / bot disconnected\n${e.host}:${e.port} · bot ${e.username}`);
+      e.wasOnline = false;
+    }
     clearInterval(e.afk);
     clearInterval(e.afk2);
     clearTimeout(e.behave);
@@ -209,19 +261,258 @@ const view = e => ({
   status: e.status, since: e.since || null, lastError: e.lastError,
 });
 
+// ---------- WhatsApp (Baileys) ----------
+let waSocket = null;
+let waState = 'disabled';
+let waPairingCode = null;
+let waLastError = null;
+let waReconnectTimer = null;
+let waPairingTimer = null;
+let waStarting = false;
+const waLogger = pino({ level: 'silent' });
+
+function whatsappConfigured() {
+  return CONFIG.WHATSAPP_GROUP_JID.endsWith('@g.us') &&
+    !CONFIG.WHATSAPP_GROUP_JID.startsWith('YOUR_') &&
+    CONFIG.WHATSAPP_PHONE_NUMBER.length >= 8;
+}
+
+async function notifyWhatsApp(message) {
+  if (!waSocket || waState !== 'connected' || !whatsappConfigured()) return;
+  try { await waSocket.sendMessage(CONFIG.WHATSAPP_GROUP_JID, { text: String(message).slice(0, 3500) }); }
+  catch (err) { console.error('[WhatsApp] Notification failed:', err.message); }
+}
+
+function getOnlineBot() {
+  return [...bots.values()].find(e => e.status === 'online' && e.bot);
+}
+
+async function handleWhatsAppMessage(message) {
+  const remoteJid = message.key && message.key.remoteJid;
+  if (!remoteJid || remoteJid !== CONFIG.WHATSAPP_GROUP_JID || message.key.fromMe) return;
+  const content = message.message || {};
+  const body = content.conversation || content.extendedTextMessage?.text ||
+    content.imageMessage?.caption || content.videoMessage?.caption || '';
+  const input = String(body).trim();
+  if (!input.startsWith('!')) return;
+  const [command, ...parts] = input.split(/\s+/);
+  const arg = parts.join(' ').trim();
+  const online = getOnlineBot();
+
+  if (command === '!help') {
+    await notifyWhatsApp('bsrealm commands:\n!status — Minecraft bot/server status\n!players — list online Minecraft players\n!say <message> — send chat into Minecraft\n!help — show this help');
+  } else if (command === '!status') {
+    const all = [...bots.values()];
+    const summary = all.length ? all.map(e => `${e.host}:${e.port} — ${e.status} (${e.username})`).join('\n') : 'No Minecraft bots are configured.';
+    await notifyWhatsApp(`📊 bsrealm status\n${summary}`);
+  } else if (command === '!players') {
+    if (!online) return notifyWhatsApp('No Minecraft bot is currently online.');
+    const names = Object.keys(online.bot.players || {}).filter(name => name !== online.username).sort();
+    await notifyWhatsApp(names.length ? `👥 Players on ${online.host}:${online.port} (${names.length}):\n${names.join(', ')}` : 'No other players are currently visible online.');
+  } else if (command === '!say') {
+    if (!arg) return notifyWhatsApp('Usage: !say <message>');
+    if (!online) return notifyWhatsApp('No Minecraft bot is currently online.');
+    try {
+      online.bot.chat(arg.slice(0, 256));
+      await notifyWhatsApp(`Sent to Minecraft as ${online.username}: ${arg.slice(0, 256)}`);
+    } catch (err) { await notifyWhatsApp(`Could not send Minecraft chat: ${err.message}`); }
+  }
+}
+
+async function startWhatsApp() {
+  if (waStarting || !whatsappConfigured()) {
+    if (!whatsappConfigured()) {
+      waState = 'not_configured';
+      console.log('[WhatsApp] Configure WHATSAPP_GROUP_JID and WHATSAPP_PHONE_NUMBER to enable WhatsApp.');
+    }
+    return;
+  }
+  waStarting = true;
+  clearTimeout(waReconnectTimer);
+  try {
+    fs.mkdirSync(CONFIG.WHATSAPP_AUTH_DIR, { recursive: true });
+    const { state, saveCreds } = await useMultiFileAuthState(CONFIG.WHATSAPP_AUTH_DIR);
+    const sock = makeWASocket({
+      auth: state,
+      logger: waLogger,
+      printQRInTerminal: false,
+      markOnlineOnConnect: false,
+      syncFullHistory: false,
+    });
+    waSocket = sock;
+    waState = state.creds.registered ? 'connecting' : 'pairing_required';
+    sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      if (type !== 'notify') return;
+      for (const message of messages) {
+        try { await handleWhatsAppMessage(message); }
+        catch (err) { console.error('[WhatsApp] Command error:', err.message); }
+      }
+    });
+    sock.ev.on('connection.update', update => {
+      const { connection, lastDisconnect } = update;
+      if (connection === 'open') {
+        waState = 'connected';
+        waPairingCode = null;
+        waLastError = null;
+        console.log('[WhatsApp] Connected. Group commands and notifications are active.');
+      } else if (connection === 'close') {
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        waSocket = null;
+        waState = statusCode === DisconnectReason.loggedOut ? 'logged_out' : 'reconnecting';
+        waLastError = lastDisconnect?.error?.message || `Connection closed (${statusCode || 'unknown'})`;
+        console.error('[WhatsApp]', waLastError);
+        if (statusCode !== DisconnectReason.loggedOut) {
+          clearTimeout(waReconnectTimer);
+          waReconnectTimer = setTimeout(() => { waStarting = false; startWhatsApp(); }, 5000);
+        } else {
+          console.error('[WhatsApp] Session logged out. Remove/re-pair the auth session to link again.');
+          waStarting = false;
+        }
+      }
+    });
+
+    if (!state.creds.registered) {
+      clearTimeout(waPairingTimer);
+      waPairingTimer = setTimeout(async () => {
+        if (waSocket !== sock || state.creds.registered) return;
+        try {
+          const code = await sock.requestPairingCode(CONFIG.WHATSAPP_PHONE_NUMBER);
+          waPairingCode = code;
+          waState = 'pairing_required';
+          console.log('\n========================================');
+          console.log('[WhatsApp] PAIRING CODE: ' + code);
+          console.log('[WhatsApp] On your phone: WhatsApp → Linked devices → Link a device → Link with phone number');
+          console.log('========================================\n');
+        } catch (err) {
+          waLastError = err.message;
+          console.error('[WhatsApp] Could not generate pairing code:', err.message);
+        }
+      }, 4000);
+    }
+  } catch (err) {
+    waState = 'error';
+    waLastError = err.message;
+    console.error('[WhatsApp] Startup failed:', err.message);
+    clearTimeout(waReconnectTimer);
+    waReconnectTimer = setTimeout(() => { waStarting = false; startWhatsApp(); }, 10000);
+  } finally {
+    waStarting = false;
+  }
+}
+
+function validAdminToken(req) {
+  const supplied = String(req.get('x-admin-token') || '');
+  if (!supplied || !fs.existsSync(ADMIN_FILE)) return false;
+  try {
+    const saved = JSON.parse(fs.readFileSync(ADMIN_FILE, 'utf8'));
+    const actual = crypto.scryptSync(supplied, Buffer.from(saved.salt, 'hex'), 64);
+    const expected = Buffer.from(saved.hash, 'hex');
+    return expected.length === actual.length && crypto.timingSafeEqual(actual, expected);
+  } catch { return false; }
+}
+
+function adminIsConfigured() {
+  return fs.existsSync(ADMIN_FILE);
+}
+
+function createInitialAdminPassword(password) {
+  if (adminIsConfigured()) throw new Error('Dashboard password is already set.');
+  if (typeof password !== 'string' || password.length < 12 || password.length > 128) {
+    throw new Error('Choose a password between 12 and 128 characters.');
+  }
+  const salt = crypto.randomBytes(16);
+  const hash = crypto.scryptSync(password, salt, 64);
+  const record = JSON.stringify({ salt: salt.toString('hex'), hash: hash.toString('hex'), createdAt: new Date().toISOString() }, null, 2);
+  // wx makes first-time setup one-time even if two requests arrive together.
+  fs.writeFileSync(ADMIN_FILE, record, { flag: 'wx', mode: 0o600 });
+}
+
 // ---------- API ----------
 const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '2kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 // serve the page even if index.html was uploaded outside the public folder
-app.get('/version', (req, res) => res.send('bsrealm v10 running. Saving bots to: ' + DATA_FILE + (DATA_DIR === '.' ? ' (NOT persistent: add a volume)' : ' (persistent)')));
+app.get('/version', (req, res) => res.send('bsrealm v11 running. Saving bots to: ' + DATA_FILE + (DATA_DIR === '.' ? ' (NOT persistent: add a volume)' : ' (persistent)')));
+app.get('/api/config', (req, res) => res.json({ host: CONFIG.MC_HOST.startsWith('YOUR_') ? '' : CONFIG.MC_HOST, port: CONFIG.MC_PORT, username: CONFIG.BOT_USERNAME }));
 app.get('/', (req, res) => {
   const f = [path.join(__dirname, 'public', 'index.html'), path.join(__dirname, 'index.html')].find(fs.existsSync);
   if (!f) return res.status(500).send('index.html is missing. Upload the public folder (with index.html inside) next to server.js.');
   res.sendFile(f);
 });
 app.use('/api', rateLimit({ windowMs: 60_000, limit: 30 }));
+
+// First-run dashboard password setup. The password is scrypt-hashed on disk;
+// no Suga environment variable is required. Setup is permanently locked once created.
+app.get('/api/admin/setup-status', (req, res) => {
+  res.json({ configured: adminIsConfigured() });
+});
+app.post('/api/admin/setup', (req, res) => {
+  if (adminIsConfigured()) return res.status(409).json({ error: 'Dashboard password has already been created. Sign in instead.' });
+  try {
+    createInitialAdminPassword(String((req.body || {}).password || ''));
+    res.json({ ok: true, message: 'Dashboard password created. You are now signed in on this device.' });
+  } catch (err) {
+    const status = adminIsConfigured() ? 409 : 400;
+    res.status(status).json({ error: err.message || 'Could not create dashboard password.' });
+  }
+});
+app.post('/api/admin/login', (req, res) => {
+  if (!adminIsConfigured()) return res.status(409).json({ error: 'Create your dashboard password first.' });
+  const password = String((req.body || {}).password || '');
+  if (!validAdminToken({ get: name => name.toLowerCase() === 'x-admin-token' ? password : '' })) {
+    return res.status(401).json({ error: 'Incorrect password.' });
+  }
+  res.json({ ok: true });
+});
+
+// Settings are edited from the mobile-friendly dashboard. Admin password hashes live separately in admin_auth.json.
+app.get('/api/settings', (req, res) => {
+  if (!validAdminToken(req)) return res.status(401).json({ error: 'Invalid admin token.' });
+  res.json({ host: CONFIG.MC_HOST.startsWith('YOUR_') ? '' : CONFIG.MC_HOST, port: CONFIG.MC_PORT, version: CONFIG.MC_VERSION, username: CONFIG.BOT_USERNAME, phoneNumber: CONFIG.WHATSAPP_PHONE_NUMBER, groupJid: CONFIG.WHATSAPP_GROUP_JID.startsWith('YOUR_') ? '' : CONFIG.WHATSAPP_GROUP_JID });
+});
+
+app.get('/api/whatsapp/groups', async (req, res) => {
+  if (!validAdminToken(req)) return res.status(401).json({ error: 'Invalid admin token.' });
+  if (!waSocket || waState !== 'connected') return res.status(409).json({ error: 'Connect WhatsApp first, then load your groups.' });
+  try {
+    const groups = await waSocket.groupFetchAllParticipating();
+    res.json(Object.entries(groups || {}).map(([jid, group]) => ({ jid, subject: group.subject || jid })).sort((a, b) => a.subject.localeCompare(b.subject)));
+  } catch (err) { res.status(500).json({ error: 'Could not load WhatsApp groups: ' + err.message }); }
+});
+
+app.post('/api/settings', (req, res) => {
+  if (!validAdminToken(req)) return res.status(401).json({ error: 'Invalid admin token.' });
+  const body = req.body || {};
+  const host = String(body.host || '').trim().toLowerCase();
+  const port = Number(body.port || 25565);
+  const version = String(body.version || '').trim();
+  const username = String(body.username || 'bsrealm').trim();
+  const phoneNumber = String(body.phoneNumber || '').replace(/\D/g, '');
+  const groupJid = String(body.groupJid || '').trim();
+  if (!/^[a-z0-9.-]{3,253}$/.test(host)) return res.status(400).json({ error: 'Enter a valid public Minecraft IP or domain.' });
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return res.status(400).json({ error: 'Port must be between 1 and 65535.' });
+  if (!/^[A-Za-z0-9_]{3,16}$/.test(username)) return res.status(400).json({ error: 'Minecraft bot username must be 3–16 letters, numbers or underscores.' });
+  if (phoneNumber && phoneNumber.length < 8) return res.status(400).json({ error: 'Enter the WhatsApp phone number with country code, digits only.' });
+  if (groupJid && !/^[0-9-]+@g\.us$/.test(groupJid)) return res.status(400).json({ error: 'Group JID should look like 123456789-123456789@g.us.' });
+  CONFIG.MC_HOST = host; CONFIG.MC_PORT = port; CONFIG.MC_VERSION = version; CONFIG.BOT_USERNAME = username;
+  CONFIG.WHATSAPP_PHONE_NUMBER = phoneNumber; CONFIG.WHATSAPP_GROUP_JID = groupJid;
+  try { saveSettings(); } catch (err) { return res.status(500).json({ error: 'Could not save settings: ' + err.message }); }
+  // Existing Minecraft bots keep their own host/port; these values apply to new bots.
+  if (waSocket) { try { waSocket.end(new Error('Dashboard settings changed')); } catch {} }
+  waSocket = null; waPairingCode = null; waState = 'restarting';
+  clearTimeout(waReconnectTimer);
+  waStarting = false;
+  setTimeout(() => startWhatsApp(), 1000);
+  res.json({ ok: true, message: 'Settings saved. WhatsApp is starting with the new settings.' });
+});
+
+// Pairing code is deliberately hidden unless the caller is authenticated with the dashboard password.
+app.get('/api/whatsapp/status', (req, res) => {
+  if (!validAdminToken(req)) return res.status(401).json({ error: 'Invalid admin token.' });
+  res.json({ state: waState, pairingCode: waPairingCode, lastError: waLastError, configured: whatsappConfigured() });
+});
 
 const owner = (req, res, next) => {
   const t = req.get('x-owner');
@@ -244,7 +535,7 @@ app.post('/api/bots', owner, async (req, res) => {
 
   if (!/^[a-z0-9.-]{3,253}$/.test(host)) return res.status(400).json({ error: 'Enter a valid server IP or domain.' });
   if (!(port >= 1 && port <= 65535)) return res.status(400).json({ error: 'Port must be 1–65535.' });
-  if (!username || !/^[A-Za-z0-9_]{3,16}$/.test(username)) username = 'bsrealm';
+  if (!username || !/^[A-Za-z0-9_]{3,16}$/.test(username)) username = CONFIG.BOT_USERNAME;
 
   const mine = [...bots.values()].filter(b => b.owner === req.owner);
   if (mine.length >= MAX_BOTS_PER_OWNER) return res.status(429).json({ error: 'You already have a bot running. Stop it first.' });
@@ -271,4 +562,7 @@ try {
   console.log('Restoring saved bots from ' + DATA_FILE);
 } catch {}
 
-app.listen(PORT, '0.0.0.0', () => console.log('Running on http://localhost:' + PORT));
+app.listen(PORT, '0.0.0.0', () => {
+  console.log('Running on http://localhost:' + PORT);
+  startWhatsApp();
+});
