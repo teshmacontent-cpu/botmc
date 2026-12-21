@@ -27,6 +27,15 @@
   .bot small { color:var(--muted); display:block; }
   .dot { display:inline-block; width:10px; height:10px; margin-right:8px; background:#888; }
   .online .dot { background:var(--accent); } .reconnecting .dot, .connecting .dot { background:#f0c24b; }
+  .wa { margin-top:24px; background:var(--panel); border:2px solid var(--line); padding:16px; }
+  .wa h2 { margin:0 0 8px; font-size:19px; } .wa p { color:var(--muted); margin:6px 0 12px; font-size:14px; }
+  .wa code { display:block; padding:12px; margin-top:10px; background:#1a2417; font-size:22px; letter-spacing:3px; text-align:center; overflow-wrap:anywhere; }
+  .wa-status { font-size:14px; color:var(--muted); margin-top:8px; }
+  .wa input { width:100%; min-width:0; }
+  .wa button { width:100%; margin-top:10px; }
+  .wa .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .wa .section-title { margin:16px 0 8px; padding-top:12px; border-top:1px solid var(--line); font-weight:700; color:var(--ink); }
+  @media (max-width:380px) { .wa .grid2 { grid-template-columns:1fr; } }
 </style>
 </head>
 <body>
@@ -53,6 +62,47 @@
   </form>
   <p id="msg" role="alert"></p>
   <section id="list" aria-live="polite"></section>
+
+  <section class="wa" aria-labelledby="waTitle">
+    <h2 id="waTitle">Dashboard setup</h2>
+    <div id="authGate">
+      <p id="authIntro">First time here? Create a private dashboard password. You will use it whenever you open settings on a new device.</p>
+      <label id="passwordLabel">Create dashboard password <input id="adminPassword" type="password" minlength="12" maxlength="128" autocomplete="new-password" placeholder="At least 12 characters"></label>
+      <label id="confirmLabel">Confirm password <input id="adminPasswordConfirm" type="password" minlength="12" maxlength="128" autocomplete="new-password" placeholder="Type it again"></label>
+      <button id="adminAction" type="button">Create dashboard password</button>
+      <div id="authMsg" class="wa-status" aria-live="polite"></div>
+    </div>
+    <div id="adminContent" hidden>
+      <p>Your dashboard is unlocked on this device. Your password hash is stored in persistent app storage, not in GitHub or Suga environment variables.</p>
+      <button id="logoutAdmin" type="button">Lock dashboard</button>
+      <button id="loadSettings" type="button">Load saved settings</button>
+
+    <div class="section-title">Minecraft server</div>
+    <label>Server IP or domain <input id="cfgHost" placeholder="play.example.com" autocomplete="off"></label>
+    <div class="grid2">
+      <label>Port <input id="cfgPort" type="number" min="1" max="65535" value="25565" inputmode="numeric"></label>
+      <label>Version <input id="cfgVersion" placeholder="e.g. 1.21.4 (blank = auto)"></label>
+    </div>
+    <label>Bot username <input id="cfgUsername" maxlength="16" value="bsrealm" autocomplete="off"></label>
+
+    <div class="section-title">WhatsApp group</div>
+    <label>WhatsApp phone number <input id="cfgPhone" type="tel" inputmode="numeric" placeholder="263771234567" autocomplete="off"></label>
+    <label>WhatsApp Group JID <input id="cfgGroup" placeholder="Select a group below or paste its JID" autocomplete="off"></label>
+    <button id="loadGroups" type="button">Load groups from linked WhatsApp</button>
+    <label id="groupSelectWrap" hidden>Choose your notification group
+      <select id="groupSelect"><option value="">Select a group</option></select>
+    </label>
+    <button id="saveSettings" type="button">Save all settings</button>
+    <div id="settingsMsg" class="wa-status" aria-live="polite"></div>
+
+    <div class="section-title">WhatsApp pairing</div>
+    <p>After saving, check the status below. Your pairing code is private and only shown after the admin token is verified.</p>
+    <button id="waCheck" type="button">Check WhatsApp status / show pairing code</button>
+    <div id="waStatus" class="wa-status" aria-live="polite">Status not checked.</div>
+    <code id="waCode" hidden></code>
+    <p id="waHelp" hidden>On your phone, open WhatsApp → Linked devices → Link a device → Link with phone number, then enter this code. Keep the auth_info_baileys folder on persistent storage.</p>
+    </div>
+  </section>
   <p class="lead" style="margin-top:28px;font-size:14px">Use only on servers where bots and PvP are permitted. PvP attacks only the exact username you enter. This bot uses offline-mode and therefore requires a server that allows it.</p>
 </main>
 
@@ -97,6 +147,117 @@
     if (!r.ok) $('msg').textContent = d.error;
     $('go').disabled = false; refresh();
   };
+  const adminPassword = () => sessionStorage.getItem('bsrealm_admin_password') || '';
+  const adminHeaders = () => ({ 'Content-Type':'application/json', 'x-admin-token':adminPassword() });
+  async function authRequest(url, password) {
+    const r = await fetch(url, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({password}) });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'Authentication failed.');
+    return d;
+  }
+  async function initAdmin() {
+    try {
+      const r = await fetch('/api/admin/setup-status'); const d = await r.json();
+      const saved = adminPassword();
+      if (!d.configured) {
+        $('authIntro').textContent = 'Welcome! Create your dashboard password. Choose at least 12 characters and keep it somewhere safe.';
+        $('passwordLabel').firstChild.textContent = 'Create dashboard password';
+        $('confirmLabel').hidden = false; $('adminAction').textContent = 'Create dashboard password';
+      } else if (saved) {
+        try {
+          await authRequest('/api/admin/login', saved);
+          $('authGate').hidden = true; $('adminContent').hidden = false;
+          await loadSettings(); return;
+        } catch { sessionStorage.removeItem('bsrealm_admin_password'); }
+        $('authIntro').textContent = 'Your dashboard is already set up. Enter your dashboard password to unlock settings.';
+        $('passwordLabel').firstChild.textContent = 'Dashboard password';
+        $('confirmLabel').hidden = true; $('adminAction').textContent = 'Unlock dashboard';
+      } else {
+        $('authIntro').textContent = 'Your dashboard is already set up. Enter your dashboard password to unlock settings.';
+        $('passwordLabel').firstChild.textContent = 'Dashboard password';
+        $('confirmLabel').hidden = true; $('adminAction').textContent = 'Unlock dashboard';
+      }
+    } catch (err) { $('authMsg').textContent = 'Could not check setup status: ' + err.message; }
+  }
+  async function adminAction() {
+    const password = $('adminPassword').value;
+    const confirm = $('adminPasswordConfirm').value;
+    const status = await (await fetch('/api/admin/setup-status')).json();
+    if (!password) { $('authMsg').textContent = 'Enter your password.'; return; }
+    if (!status.configured && password.length < 12) { $('authMsg').textContent = 'Use at least 12 characters.'; return; }
+    if (!status.configured && password !== confirm) { $('authMsg').textContent = 'The passwords do not match.'; return; }
+    $('adminAction').disabled = true; $('authMsg').textContent = 'Please wait…';
+    try {
+      await authRequest(status.configured ? '/api/admin/login' : '/api/admin/setup', password);
+      sessionStorage.setItem('bsrealm_admin_password', password);
+      $('adminPassword').value = ''; $('adminPasswordConfirm').value = '';
+      $('authGate').hidden = true; $('adminContent').hidden = false;
+      $('authMsg').textContent = '';
+      await loadSettings();
+    } catch (err) { $('authMsg').textContent = err.message; }
+    finally { $('adminAction').disabled = false; }
+  }
+  function lockAdmin() {
+    sessionStorage.removeItem('bsrealm_admin_password');
+    $('adminContent').hidden = true; $('authGate').hidden = false;
+    $('adminPassword').value = ''; $('adminPasswordConfirm').value = '';
+    $('authMsg').textContent = 'Dashboard locked.';
+  }
+  async function loadSettings() {
+    if (!adminPassword()) return;
+    try {
+      const r = await fetch('/api/settings', { headers: adminHeaders() });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'Could not load settings.');
+      $('cfgHost').value = d.host || ''; $('cfgPort').value = d.port || 25565;
+      $('cfgVersion').value = d.version || ''; $('cfgUsername').value = d.username || 'bsrealm';
+      $('cfgPhone').value = d.phoneNumber || ''; $('cfgGroup').value = d.groupJid || '';
+      $('settingsMsg').textContent = 'Saved settings loaded.';
+    } catch (err) { $('settingsMsg').textContent = err.message; }
+  }
+  async function saveSettings() {
+    if (!adminPassword()) { lockAdmin(); return; }
+    const payload = { host:$('cfgHost').value.trim(), port:$('cfgPort').value, version:$('cfgVersion').value.trim(), username:$('cfgUsername').value.trim(), phoneNumber:$('cfgPhone').value.trim(), groupJid:$('cfgGroup').value.trim() };
+    $('saveSettings').disabled = true; $('settingsMsg').textContent = 'Saving…';
+    try {
+      const r = await fetch('/api/settings', { method:'POST', headers:adminHeaders(), body:JSON.stringify(payload) });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'Could not save settings.');
+      $('settingsMsg').textContent = d.message || 'Settings saved.';
+      $('host').value = payload.host; $('port').value = payload.port;
+    } catch (err) { $('settingsMsg').textContent = err.message; }
+    finally { $('saveSettings').disabled = false; }
+  }
+  async function checkWhatsApp() {
+    if (!adminPassword()) { lockAdmin(); return; }
+    try {
+      const r = await fetch('/api/whatsapp/status', { headers: adminHeaders() });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'Could not read WhatsApp status.');
+      $('waStatus').textContent = 'WhatsApp: ' + d.state + (d.lastError ? ' · ' + d.lastError : '') + (!d.configured ? ' · Save your phone number and group JID above.' : '');
+      $('waCode').hidden = !d.pairingCode; $('waHelp').hidden = !d.pairingCode; $('waCode').textContent = d.pairingCode || '';
+    } catch (err) { $('waCode').hidden = true; $('waHelp').hidden = true; $('waStatus').textContent = err.message; }
+  }
+  async function loadGroups() {
+    if (!adminPassword()) { lockAdmin(); return; }
+    $('settingsMsg').textContent = 'Loading WhatsApp groups…';
+    try {
+      const r = await fetch('/api/whatsapp/groups', { headers:adminHeaders() }); const d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'Could not load groups.');
+      const select = $('groupSelect'); select.replaceChildren(new Option('Select a group', ''));
+      for (const g of d) select.add(new Option(g.subject + ' · ' + g.jid, g.jid));
+      $('groupSelectWrap').hidden = false; $('settingsMsg').textContent = d.length ? 'Choose your group from the list.' : 'No WhatsApp groups were found.';
+    } catch (err) { $('settingsMsg').textContent = err.message; }
+  }
+  $('groupSelect').addEventListener('change', () => { if ($('groupSelect').value) $('cfgGroup').value = $('groupSelect').value; });
+  $('loadGroups').addEventListener('click', loadGroups);
+  $('loadSettings').addEventListener('click', loadSettings);
+  $('saveSettings').addEventListener('click', saveSettings);
+  $('waCheck').addEventListener('click', checkWhatsApp);
+  $('adminAction').addEventListener('click', adminAction);
+  $('logoutAdmin').addEventListener('click', lockAdmin);
+  initAdmin();
+  fetch('/api/config').then(r => r.json()).then(c => { if (c.host) { $('host').value = c.host; $('cfgHost').value = c.host; } if (c.port) { $('port').value = c.port; $('cfgPort').value = c.port; } if (c.username) $('cfgUsername').value = c.username; }).catch(() => {});
   refresh(); setInterval(refresh, 5000);
 </script>
 </body>
