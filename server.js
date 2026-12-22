@@ -4,7 +4,13 @@ const mineflayer = require('mineflayer');
 const dns = require('dns').promises;
 const net = require('net');
 const fs = require('fs');
-const crypto = require('crypto');
+const crypto = require('node:crypto');
+// Baileys versions may reference Node's crypto module as a global.
+// Some hosting runtimes (especially Node 18 configurations) do not expose it.
+// Set it before loading Baileys so pairing-code generation can use it.
+if (typeof globalThis.crypto === 'undefined' || typeof globalThis.crypto.randomBytes !== 'function') {
+  globalThis.crypto = crypto;
+}
 const path = require('path');
 const pino = require('pino');
 const { default: makeWASocket, useMultiFileAuthState, DisconnectReason } = require('@whiskeysockets/baileys');
