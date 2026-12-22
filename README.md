@@ -4,7 +4,7 @@ Combined Mineflayer dashboard and WhatsApp group companion bot.
 
 ## Setup
 
-1. Install Node.js 18.17 or newer.
+1. Install Node.js 22.12 or newer.
 2. Run `npm install` and `npm start`.
 3. Open the web dashboard on your phone and create a private dashboard password the first time you visit. No Suga admin-token environment variable is required.
 4. Unlock the dashboard, enter the Minecraft server IP/port/version/bot username and WhatsApp phone number (country code + number, digits only), then tap **Save all settings**. You can leave the group JID blank until WhatsApp is linked.
@@ -22,4 +22,4 @@ Open the dashboard and create a password (12+ characters). It is stored as a scr
 
 ### WhatsApp 405 handshake fix
 
-BSRealm uses the pinned Baileys 7.0.0-rc14 build and resolves the live WhatsApp Web client revision with `fetchLatestWaWebVersion()` before creating a WhatsApp socket. This avoids repeatedly advertising a stale bundled client revision that WhatsApp may reject with HTTP 405. The resolved version is logged at startup.
+BSRealm uses the pinned Baileys 7.2.0 build and resolves the live WhatsApp Web client revision with `fetchLatestWaWebVersion()` before creating a WhatsApp socket. This avoids repeatedly advertising a stale bundled client revision that WhatsApp may reject with HTTP 405. The resolved version is logged at startup.

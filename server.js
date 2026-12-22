@@ -5,16 +5,15 @@ const dns = require('dns').promises;
 const net = require('net');
 const fs = require('fs');
 const crypto = require('node:crypto');
-// Baileys versions may reference Node's crypto module as a global.
-// Some hosting runtimes (especially Node 18 configurations) do not expose it.
-// Set it before loading Baileys so pairing-code generation can use it.
-if (typeof globalThis.crypto === 'undefined' || typeof globalThis.crypto.randomBytes !== 'function') {
-  globalThis.crypto = crypto;
-}
 const path = require('path');
 const { startBehavior } = require('./behavior');
 const pino = require('pino');
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestWaWebVersion, Browsers } = require('@whiskeysockets/baileys');
+let baileys; // loaded on first use, so a library error can't take down the dashboard
+
+const explain = m => /unsupported.*version|protocol version/i.test(m)
+  ? `Your server's Minecraft version is too new for this bot (max 26.1). Add ViaVersion + ViaBackwards to the server. (${m})`
+  : /unverified_username|verify username/i.test(m)
+    ? 'The server is in online mode. It must allow offline (cracked) players.' : m;
 
 // ---------- configuration: set these values as environment variables on Suga Cloud ----------
 // Minecraft hosts/ports are still entered per bot in the dashboard; these are defaults/documentation.
@@ -110,14 +109,24 @@ async function connect(e) {
       ...(CONFIG.MC_VERSION ? { version: CONFIG.MC_VERSION } : {}),
     });
   } catch (err) {
-    e.lastError = err.message;
+    e.lastError = explain(err.message);
+    console.log('[MC]', err.message);
     return scheduleReconnect(e);
   }
 
   // watchdog: a hung connection attempt (e.g. server mid-restart) gets cut and retried
   clearTimeout(e.watchdog);
+  const attempt = e.bot;
   e.watchdog = setTimeout(() => {
-    if (e.status === 'connecting') { try { e.bot && e.bot.end(); } catch {} }
+    if (e.status !== 'connecting') return;
+    try { attempt.end(); } catch {}
+    // some failures never emit 'end', which left the bot "connecting" forever
+    e.watchdog = setTimeout(() => {
+      if (e.bot !== attempt || e.status !== 'connecting') return;
+      attempt.removeAllListeners('end');
+      e.bot = null;
+      scheduleReconnect(e);
+    }, 5000);
   }, 45000);
 
   // no physics = the bot never sends movement packets (some servers kick with
@@ -143,7 +152,8 @@ async function connect(e) {
   });
   e.bot.on('kicked', reason => {
     const text = typeof reason === 'string' ? reason : JSON.stringify(reason);
-    e.lastError = 'Kicked: ' + text.slice(0, 200);
+    e.lastError = explain('Kicked: ' + text.slice(0, 200));
+    console.log('[MC]', e.lastError);
     // some servers reject the bot's walking packets: fall back to standing still
     if (e.mode !== 'still' && /invalid move/i.test(text)) {
       e.mode = 'still';
@@ -151,7 +161,7 @@ async function connect(e) {
       save();
     }
   });
-  e.bot.on('error', err => { e.lastError = err.message; });
+  e.bot.on('error', err => { e.lastError = explain(err.message); console.log('[MC]', err.message); });
   e.bot.on('playerJoined', player => {
     if (player && player.username && player.username !== e.username && e.status === 'online' && Date.now() - e.since > 5000) {
       notifyWhatsApp(`👋 ${player.username} joined ${e.host}:${e.port}`);
@@ -301,26 +311,24 @@ async function startWhatsApp() {
   clearTimeout(waReconnectTimer);
   waReconnectScheduled = false;
   try {
+    baileys ||= await import('@whiskeysockets/baileys');
+    const { useMultiFileAuthState, DisconnectReason, fetchLatestWaWebVersion, Browsers } = baileys;
+    const makeWASocket = typeof baileys.default === 'function' ? baileys.default : baileys.makeWASocket;
     fs.mkdirSync(CONFIG.WHATSAPP_AUTH_DIR, { recursive: true });
-    const { state, saveCreds } = await useMultiFileAuthState(CONFIG.WHATSAPP_AUTH_DIR);
+    let { state, saveCreds } = await useMultiFileAuthState(CONFIG.WHATSAPP_AUTH_DIR);
+    // a half-finished pairing gets treated as a login and rejected, so start it clean
+    if (state.creds.me && !state.creds.account) {
+      fs.rmSync(path.join(CONFIG.WHATSAPP_AUTH_DIR, 'creds.json'), { force: true });
+      ({ state, saveCreds } = await useMultiFileAuthState(CONFIG.WHATSAPP_AUTH_DIR));
+    }
     if (generation !== waGeneration) return;
 
-    // WhatsApp periodically rejects Baileys' bundled Web client revision with HTTP 405.
-    // Resolve the live WhatsApp Web revision for each new socket instead of using
-    // the stale revision bundled in older Baileys releases.
-    if (typeof fetchLatestWaWebVersion !== 'function') {
-      throw new Error('This Baileys build does not provide fetchLatestWaWebVersion; install the pinned supported version.');
-    }
-    const waWeb = await fetchLatestWaWebVersion();
+    const waWeb = await fetchLatestWaWebVersion?.().catch(() => null);
     if (generation !== waGeneration) return;
-    if (!waWeb || !Array.isArray(waWeb.version) || waWeb.version.length !== 3) {
-      throw new Error('Could not resolve a valid live WhatsApp Web version.');
-    }
-    console.log(`[WhatsApp] Using live WhatsApp Web version ${waWeb.version.join('.')}.`);
 
     const sock = makeWASocket({
       auth: state,
-      version: waWeb.version,
+      ...(waWeb?.isLatest ? { version: waWeb.version } : {}),
       browser: Browsers.macOS('Chrome'),
       logger: waLogger,
       printQRInTerminal: false,
@@ -367,22 +375,14 @@ async function startWhatsApp() {
 
     sock.ev.on('connection.update', update => {
       if (generation !== waGeneration || waSocket !== sock) return;
-      const { connection, lastDisconnect } = update;
-      if (connection === 'connecting') {
-        if (!state.creds.registered && !pairingRequested && !waPairingTimer) {
-          waPairingTimer = setTimeout(() => {
-            waPairingTimer = null;
-            requestPairingCode();
-          }, 5000);
-        }
-      } else if (connection === 'open') {
-        clearTimeout(waPairingTimer);
-        waPairingTimer = null;
+      const { connection, lastDisconnect, qr } = update;
+      if (qr) requestPairingCode(); // a QR event means the server is ready to pair
+      if (connection === 'open') {
         waState = 'connected';
         waPairingCode = null;
         waLastError = null;
         waReconnectAttempts = 0;
-        console.log('[WhatsApp] Connected. Select a notification group in the dashboard to enable group commands and notifications.');
+        console.log('[WhatsApp] Connected.');
       } else if (connection === 'close' && !closed) {
         closed = true;
         clearTimeout(waPairingTimer);
@@ -473,7 +473,7 @@ app.set('trust proxy', 1);
 app.use(express.json({ limit: '2kb' }));
 
 // serve the page even if index.html was uploaded outside the public folder
-app.get('/version', (req, res) => res.send('bsrealm v11 running. Saving bots to: ' + DATA_FILE + (DATA_DIR === '.' ? ' (NOT persistent: add a volume)' : ' (persistent)')));
+app.get('/version', (req, res) => res.send('bsrealm v12 running. Saving bots to: ' + DATA_FILE + (DATA_DIR === '.' ? ' (NOT persistent: add a volume)' : ' (persistent)')));
 app.get('/api/config', (req, res) => res.json({ host: CONFIG.MC_HOST.startsWith('YOUR_') ? '' : CONFIG.MC_HOST, port: CONFIG.MC_PORT, username: CONFIG.BOT_USERNAME }));
 app.get('/', (req, res) => {
   const f = path.join(__dirname, 'index.html');
@@ -564,7 +564,7 @@ app.get('/api/bots', owner, (req, res) => {
 });
 
 app.post('/api/bots', owner, async (req, res) => {
-  if (!validAdminToken(req)) return res.status(401).json({ error: 'Unlock the dashboard with your password first.' });
+  if (!validAdminToken(req)) return res.status(401).json({ error: 'Scroll down to Dashboard setup, unlock with your password, then try again.' });
   let { host, port, username, mode, target } = req.body || {};
   mode = ['human', 'pvp'].includes(mode) ? mode : 'still';
   target = String(target || '').trim();
@@ -589,7 +589,7 @@ app.post('/api/bots', owner, async (req, res) => {
 });
 
 app.delete('/api/bots/:id', owner, (req, res) => {
-  if (!validAdminToken(req)) return res.status(401).json({ error: 'Unlock the dashboard with your password first.' });
+  if (!validAdminToken(req)) return res.status(401).json({ error: 'Scroll down to Dashboard setup, unlock with your password, then try again.' });
   const e = bots.get(req.params.id);
   if (!e || e.owner !== req.owner) return res.status(404).json({ error: 'Bot not found.' });
   stop(e);
