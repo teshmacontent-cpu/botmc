@@ -6,14 +6,15 @@ const rank = item => { const i = TIERS.findIndex(t => item.name.startsWith(t)); 
 const best = (bot, re) => bot.inventory.items().filter(i => re.test(i.name)).sort((a, b) => rank(a) - rank(b))[0];
 
 // One loop owns all movement, so tasks can never fight each other.
-function startBehavior(bot, entry) {
-  let busy = false, goalKey = '', home = null, nextWander = 0, nextAttack = 0, nextGear = 0;
+function startBehavior(bot, entry, opts) {
+  entry.order = null;
+  let movements, busy = false, goalKey = '', home = null, nextWander = 0, nextAttack = 0, nextGear = 0;
   let lastPos = null, lastMoved = Date.now();
   const moves = entry.mode !== 'still';
 
   if (moves) {
     bot.loadPlugin(pathfinder);
-    const m = new Movements(bot);
+    const m = movements = new Movements(bot);
     m.canDig = false;              // never damage the world
     m.allow1by1towers = false;
     m.scafoldingBlocks = [];
@@ -35,11 +36,11 @@ function startBehavior(bot, entry) {
   };
 
   async function upkeep() {
-    if (bot.food <= 14) {
+    if (opts.autoeat && bot.food <= 14) {
       const food = bot.inventory.items().find(i => bot.registry.foodsByName[i.name] && !BAD_FOOD.has(i.name));
       if (food) { await bot.equip(food, 'hand'); await bot.consume(); return; }
     }
-    if (Date.now() < nextGear) return;
+    if (!opts.autoarmor || Date.now() < nextGear) return;
     nextGear = Date.now() + 10000;
     for (const [slot, re] of [['head', /_helmet$/], ['torso', /_chestplate$/], ['legs', /_leggings$/], ['feet', /_boots$/]]) {
       const item = best(bot, re);
@@ -56,6 +57,7 @@ function startBehavior(bot, entry) {
       const t = name && bot.players[name].entity;
       if (t && t.position.distanceTo(me) < 32) return t;
     }
+    if (!opts.defend) return null;
     return bot.nearestEntity(x => (x.type === 'hostile' || x.kind === 'Hostile mobs') &&
       !['enderman', 'zombified_piglin', 'piglin'].includes(x.name) && x.position.distanceTo(me) < 8);
   }
@@ -77,16 +79,26 @@ function startBehavior(bot, entry) {
 
   async function idle() {
     const now = Date.now();
-    if (goalKey.startsWith('chase') || goalKey.startsWith('flee')) { goalKey = ''; bot.pathfinder?.setGoal(null); }
+    if (/^(chase|flee|follow|stay|goto)/.test(goalKey)) { goalKey = ''; bot.pathfinder?.setGoal(null); }
     if (now < nextWander) return;
     nextWander = now + 4000 + Math.random() * 8000;
-    if (moves && !bot.pathfinder.isMoving() && Math.random() < 0.55) {
-      home ||= bot.entity.position.clone();
-      const x = home.x + (Math.random() - 0.5) * 16, z = home.z + (Math.random() - 0.5) * 16;
+    if (opts.wander && moves && !bot.pathfinder.isMoving() && Math.random() < 0.55) {
+      const base = entry.homePos || (home ||= bot.entity.position.clone());
+      const x = base.x + (Math.random() - 0.5) * opts.radius, z = base.z + (Math.random() - 0.5) * opts.radius;
       setGoal(`walk${now}`, new goals.GoalNearXZ(x, z, 1));
-    } else if (!bot.pathfinder?.isMoving()) {
+    } else if (opts.idlelook && !bot.pathfinder?.isMoving()) {
       await bot.look(bot.entity.yaw + (Math.random() - 0.5) * 2.4, (Math.random() - 0.5) * 0.5);
     }
+  }
+
+  function obey(o) {
+    if (o.type === 'stay') return setGoal('stay', null);
+    if (o.type === 'follow') {
+      const t = bot.players[o.name]?.entity;
+      return t && setGoal('follow' + t.id, new goals.GoalFollow(t, 2), true);
+    }
+    if (bot.entity.position.distanceTo(o.pos) < 2.5) { entry.order = null; return; }
+    setGoal(`goto${o.pos}`, new goals.GoalNear(o.pos.x, o.pos.y, o.pos.z, 1));
   }
 
   function checkStuck() {
@@ -103,14 +115,19 @@ function startBehavior(bot, entry) {
     busy = true;
     try {
       const threat = moves && findThreat();
+      if (movements) { movements.allowSprinting = opts.sprint; movements.allowParkour = opts.parkour; }
       if (threat) await fight(threat);
-      else { await upkeep(); if (moves) await idle(); }
+      else {
+        await upkeep();
+        if (moves && entry.order) obey(entry.order);
+        else if (moves) await idle();
+      }
       if (moves) checkStuck();
     } catch (err) { entry.lastError = `Behaviour: ${err.message}`; }
     finally { busy = false; }
   }, 250);
 
-  const onDeath = () => { goalKey = ''; home = null; bot.pathfinder?.setGoal(null); };
+  const onDeath = () => { goalKey = ''; home = null; entry.order = null; bot.pathfinder?.setGoal(null); };
   bot.on('death', onDeath);
   return () => { clearInterval(timer); bot.removeListener('death', onDeath); };
 }

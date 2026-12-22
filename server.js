@@ -60,6 +60,7 @@ process.on('uncaughtException', err => console.error('Uncaught:', err && err.mes
 process.on('unhandledRejection', err => console.error('Unhandled:', err && err.message));
 
 const bots = new Map(); // id -> entry
+const control = require('./commands')({ bots, CONFIG, DATA_DIR, addBot, stop, save, saveSettings, send: m => notifyWhatsApp(m) });
 
 // ---------- safety: never let users aim bots at private/internal addresses ----------
 function isPrivate(ip) {
@@ -148,7 +149,8 @@ async function connect(e) {
     }, 20000);
 
     e.stopBehavior?.();
-    e.stopBehavior = startBehavior(e.bot, e);
+    e.stopBehavior = startBehavior(e.bot, e, control.opts);
+    control.attach(e);
   });
   e.bot.on('kicked', reason => {
     const text = typeof reason === 'string' ? reason : JSON.stringify(reason);
@@ -163,12 +165,12 @@ async function connect(e) {
   });
   e.bot.on('error', err => { e.lastError = explain(err.message); console.log('[MC]', err.message); });
   e.bot.on('playerJoined', player => {
-    if (player && player.username && player.username !== e.username && e.status === 'online' && Date.now() - e.since > 5000) {
+    if (control.opts.joinalerts && player?.username && player.username !== e.username && e.status === 'online' && Date.now() - e.since > 5000) {
       notifyWhatsApp(`👋 ${player.username} joined ${e.host}:${e.port}`);
     }
   });
   e.bot.on('playerLeft', player => {
-    if (player && player.username && player.username !== e.username) {
+    if (control.opts.joinalerts && player?.username && player.username !== e.username) {
       notifyWhatsApp(`🚪 ${player.username} left ${e.host}:${e.port}`);
     }
   });
@@ -189,6 +191,7 @@ async function connect(e) {
 
 function scheduleReconnect(e) {
   if (e.stopped) return;
+  if (!control.opts.autoreconnect) { e.status = 'offline'; return; }
   e.status = 'reconnecting';
   e.attempts++;
   const delay = Math.min(5000 + e.attempts * 5000, 60000) + Math.random() * 3000; // 10s .. 60s
@@ -248,45 +251,11 @@ function whatsappConfigured() {
 async function notifyWhatsApp(message) {
   const sock = waSocket;
   if (!sock || waState !== 'connected' || !whatsappGroupConfigured()) return;
-  try { await sock.sendMessage(CONFIG.WHATSAPP_GROUP_JID, { text: String(message).slice(0, 3500) }); }
+  try { await sock.sendMessage(CONFIG.WHATSAPP_GROUP_JID, { text: String(message).slice(0, 6000) }); }
   catch (err) { console.error('[WhatsApp] Notification failed:', err.message); }
 }
 
-function getOnlineBot() {
-  return [...bots.values()].find(e => e.status === 'online' && e.bot);
-}
-
-async function handleWhatsAppMessage(message) {
-  const remoteJid = message.key && message.key.remoteJid;
-  if (!remoteJid || remoteJid !== CONFIG.WHATSAPP_GROUP_JID || message.key.fromMe) return;
-  const content = message.message || {};
-  const body = content.conversation || content.extendedTextMessage?.text ||
-    content.imageMessage?.caption || content.videoMessage?.caption || '';
-  const input = String(body).trim();
-  if (!input.startsWith('!')) return;
-  const [command, ...parts] = input.split(/\s+/);
-  const arg = parts.join(' ').trim();
-  const online = getOnlineBot();
-
-  if (command === '!help') {
-    await notifyWhatsApp('bsrealm commands:\n!status — Minecraft bot/server status\n!players — list online Minecraft players\n!say <message> — send chat into Minecraft\n!help — show this help');
-  } else if (command === '!status') {
-    const all = [...bots.values()];
-    const summary = all.length ? all.map(e => `${e.host}:${e.port} — ${e.status} (${e.username})`).join('\n') : 'No Minecraft bots are configured.';
-    await notifyWhatsApp(`📊 bsrealm status\n${summary}`);
-  } else if (command === '!players') {
-    if (!online) return notifyWhatsApp('No Minecraft bot is currently online.');
-    const names = Object.keys(online.bot.players || {}).filter(name => name !== online.username).sort();
-    await notifyWhatsApp(names.length ? `👥 Players on ${online.host}:${online.port} (${names.length}):\n${names.join(', ')}` : 'No other players are currently visible online.');
-  } else if (command === '!say') {
-    if (!arg) return notifyWhatsApp('Usage: !say <message>');
-    if (!online) return notifyWhatsApp('No Minecraft bot is currently online.');
-    try {
-      online.bot.chat(arg.slice(0, 256));
-      await notifyWhatsApp(`Sent to Minecraft as ${online.username}: ${arg.slice(0, 256)}`);
-    } catch (err) { await notifyWhatsApp(`Could not send Minecraft chat: ${err.message}`); }
-  }
-}
+const handleWhatsAppMessage = m => control.handle(m);
 
 function scheduleWhatsAppReconnect(generation, delay) {
   if (generation !== waGeneration || waReconnectScheduled || !whatsappPhoneConfigured()) return;
@@ -473,7 +442,7 @@ app.set('trust proxy', 1);
 app.use(express.json({ limit: '2kb' }));
 
 // serve the page even if index.html was uploaded outside the public folder
-app.get('/version', (req, res) => res.send('bsrealm v12 running. Saving bots to: ' + DATA_FILE + (DATA_DIR === '.' ? ' (NOT persistent: add a volume)' : ' (persistent)')));
+app.get('/version', (req, res) => res.send('bsrealm v13 running. Saving bots to: ' + DATA_FILE + (DATA_DIR === '.' ? ' (NOT persistent: add a volume)' : ' (persistent)')));
 app.get('/api/config', (req, res) => res.json({ host: CONFIG.MC_HOST.startsWith('YOUR_') ? '' : CONFIG.MC_HOST, port: CONFIG.MC_PORT, username: CONFIG.BOT_USERNAME }));
 app.get('/', (req, res) => {
   const f = path.join(__dirname, 'index.html');
@@ -560,7 +529,7 @@ const owner = (req, res, next) => {
 };
 
 app.get('/api/bots', owner, (req, res) => {
-  res.json([...bots.values()].filter(b => b.owner === req.owner).map(view));
+  res.json([...bots.values()].filter(b => [req.owner, 'whatsapp'].includes(b.owner)).map(view));
 });
 
 app.post('/api/bots', owner, async (req, res) => {
@@ -576,7 +545,7 @@ app.post('/api/bots', owner, async (req, res) => {
   if (!(port >= 1 && port <= 65535)) return res.status(400).json({ error: 'Port must be 1–65535.' });
   if (!username || !/^[A-Za-z0-9_]{3,16}$/.test(username)) username = CONFIG.BOT_USERNAME;
 
-  const mine = [...bots.values()].filter(b => b.owner === req.owner);
+  const mine = [...bots.values()].filter(b => [req.owner, 'whatsapp'].includes(b.owner));
   if (mine.length >= MAX_BOTS_PER_OWNER) return res.status(429).json({ error: 'You already have a bot running. Stop it first.' });
   if (bots.size >= MAX_BOTS_TOTAL) return res.status(503).json({ error: 'The service is full right now.' });
 
@@ -591,7 +560,7 @@ app.post('/api/bots', owner, async (req, res) => {
 app.delete('/api/bots/:id', owner, (req, res) => {
   if (!validAdminToken(req)) return res.status(401).json({ error: 'Scroll down to Dashboard setup, unlock with your password, then try again.' });
   const e = bots.get(req.params.id);
-  if (!e || e.owner !== req.owner) return res.status(404).json({ error: 'Bot not found.' });
+  if (!e || ![req.owner, 'whatsapp'].includes(e.owner)) return res.status(404).json({ error: 'Bot not found.' });
   stop(e);
   res.json({ ok: true });
 });
