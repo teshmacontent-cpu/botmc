@@ -12,6 +12,7 @@ if (typeof globalThis.crypto === 'undefined' || typeof globalThis.crypto.randomB
   globalThis.crypto = crypto;
 }
 const path = require('path');
+const { startBehavior } = require('./behavior');
 const pino = require('pino');
 const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestWaWebVersion, Browsers } = require('@whiskeysockets/baileys');
 
@@ -97,6 +98,7 @@ async function connect(e) {
   e.status = 'connecting';
   try {
     await assertPublic(e.host);
+    if (e.stopped) return;
     e.bot = mineflayer.createBot({
       host: e.host,
       port: e.port,
@@ -136,8 +138,8 @@ async function connect(e) {
       try { e.bot.swingArm('right'); } catch {}
     }, 20000);
 
-    e.home = null;
-    if (e.mode !== 'still') e.behave = setTimeout(() => humanStep(e), 2500);
+    e.stopBehavior?.();
+    e.stopBehavior = startBehavior(e.bot, e);
   });
   e.bot.on('kicked', reason => {
     const text = typeof reason === 'string' ? reason : JSON.stringify(reason);
@@ -151,7 +153,7 @@ async function connect(e) {
   });
   e.bot.on('error', err => { e.lastError = err.message; });
   e.bot.on('playerJoined', player => {
-    if (player && player.username && player.username !== e.username) {
+    if (player && player.username && player.username !== e.username && e.status === 'online' && Date.now() - e.since > 5000) {
       notifyWhatsApp(`👋 ${player.username} joined ${e.host}:${e.port}`);
     }
   });
@@ -167,115 +169,12 @@ async function connect(e) {
     }
     clearInterval(e.afk);
     clearInterval(e.afk2);
-    clearTimeout(e.behave);
-    clearMovement(e);
+    e.stopBehavior?.();
     clearTimeout(e.stable);
     clearTimeout(e.watchdog);
     e.bot = null;
     scheduleReconnect(e);
   });
-}
-
-// ---------- player-like behavior and opt-in PvP ----------
-// Keep movement commands short and mutually exclusive. Overlapping key timers
-// previously allowed stale callbacks to release newer movement commands.
-function clearMovement(e) {
-  if (e.controlTimers) {
-    for (const timer of e.controlTimers.values()) clearTimeout(timer);
-    e.controlTimers.clear();
-  }
-  const b = e.bot;
-  if (b) {
-    for (const key of ['forward', 'back', 'left', 'right', 'jump', 'sprint', 'sneak']) {
-      try { b.setControlState(key, false); } catch {}
-    }
-  }
-}
-
-function holdMovement(e, key, ms) {
-  const b = e.bot;
-  if (!b || e.stopped) return;
-  e.controlTimers ||= new Map();
-  const previous = e.controlTimers.get(key);
-  if (previous) clearTimeout(previous);
-  try { b.setControlState(key, true); } catch { return; }
-  const timer = setTimeout(() => {
-    try { if (e.bot === b) b.setControlState(key, false); } catch {}
-    e.controlTimers?.delete(key);
-  }, ms);
-  e.controlTimers.set(key, timer);
-}
-
-// Only walk into a space that is clear at feet/head height and has a solid
-// block underneath. This avoids walking into walls and stepping off ledges.
-function hasSafeStep(b) {
-  if (!b?.entity?.position) return false;
-  const pos = b.entity.position;
-  const yaw = b.entity.yaw || 0;
-  const dx = -Math.sin(yaw) * 0.8;
-  const dz = Math.cos(yaw) * 0.8;
-  const x = Math.floor(pos.x + dx);
-  const z = Math.floor(pos.z + dz);
-  const y = Math.floor(pos.y);
-  const feet = b.blockAt({ x, y, z });
-  const head = b.blockAt({ x, y: y + 1, z });
-  const floor = b.blockAt({ x, y: y - 1, z });
-  return !!feet && !!head && !!floor &&
-    feet.boundingBox !== 'block' && head.boundingBox !== 'block' &&
-    floor.boundingBox === 'block';
-}
-
-function humanStep(e) {
-  const b = e.bot;
-  if (!b || e.stopped || e.mode === 'still' || !b.entity) return;
-  clearMovement(e);
-
-  try {
-    // Do not issue movement while airborne, during a respawn, or before the
-    // server has completed the player's spawn state.
-    if (b.entity.onGround === false) {
-      e.behave = setTimeout(() => humanStep(e), 900);
-      return;
-    }
-
-    if (e.mode === 'pvp') {
-      const target = Object.values(b.players).find(p =>
-        p.username && p.username.toLowerCase() === (e.target || '').toLowerCase() && p.entity);
-      if (target?.entity) {
-        const distance = b.entity.position.distanceTo(target.entity.position);
-        Promise.resolve(b.lookAt(target.entity.position.offset(0, 1.2, 0), true)).catch(() => {});
-        if (distance > 3.2 && hasSafeStep(b)) {
-          holdMovement(e, 'forward', Math.min(450, Math.max(180, distance * 45)));
-        } else if (distance <= 3.2) {
-          try { b.attack(target.entity); } catch {}
-        }
-      } else {
-        Promise.resolve(b.look(b.entity.yaw + (Math.random() - 0.5) * 1.2, 0)).catch(() => {});
-      }
-    } else {
-      const r = Math.random();
-      if (r < 0.28) {
-        Promise.resolve(b.look(b.entity.yaw + (Math.random() - 0.5) * 2.4, 0)).catch(() => {});
-      } else if (r < 0.76) {
-        const home = e.home || (e.home = b.entity.position.clone());
-        const distanceHome = b.entity.position.distanceTo(home);
-        if (distanceHome > 8) {
-          Promise.resolve(b.lookAt(home.offset(0, 1.2, 0), false)).catch(() => {});
-        } else {
-          Promise.resolve(b.look(b.entity.yaw + (Math.random() - 0.5) * 1.4, 0)).catch(() => {});
-        }
-        if (hasSafeStep(b)) holdMovement(e, 'forward', 350 + Math.random() * 650);
-      } else if (r < 0.88) {
-        try { b.swingArm('right'); } catch {}
-      } else {
-        try { b.setQuickBarSlot(Math.floor(Math.random() * 9)); } catch {}
-      }
-    }
-  } catch (err) {
-    e.lastError = `Movement paused: ${err.message}`;
-    clearMovement(e);
-  }
-  e.behave = setTimeout(() => humanStep(e), 2200 + Math.random() * 3500);
 }
 
 function scheduleReconnect(e) {
@@ -291,8 +190,7 @@ function stop(e) {
   clearTimeout(e.timer);
   clearInterval(e.afk);
   clearInterval(e.afk2);
-  clearTimeout(e.behave);
-  clearMovement(e);
+  e.stopBehavior?.();
   clearTimeout(e.stable);
   clearTimeout(e.watchdog);
   try { e.bot && e.bot.quit(); } catch {}
@@ -499,10 +397,13 @@ async function startWhatsApp() {
         if (statusCode !== DisconnectReason.loggedOut) {
           waReconnectAttempts++;
           const delay = Math.min(5000 * (2 ** Math.min(waReconnectAttempts - 1, 4)), 60000);
-          scheduleWhatsAppReconnect(generation, delay);
+          scheduleWhatsAppReconnect(generation, statusCode === DisconnectReason.connectionReplaced ? 60000 : delay);
         } else {
           waState = 'logged_out';
-          console.error('[WhatsApp] Session logged out. Re-pair from the dashboard; existing credentials were preserved.');
+          try {
+            fs.renameSync(CONFIG.WHATSAPP_AUTH_DIR, `${CONFIG.WHATSAPP_AUTH_DIR}.old-${Date.now()}`);
+            scheduleWhatsAppReconnect(generation, 5000);
+          } catch (err) { console.error('[WhatsApp] Could not set aside old session:', err.message); }
         }
       }
     });
@@ -579,7 +480,9 @@ app.get('/', (req, res) => {
   if (!fs.existsSync(f)) return res.status(500).send('index.html is missing. Upload it beside server.js.');
   res.sendFile(f);
 });
-app.use('/api', rateLimit({ windowMs: 60_000, limit: 30 }));
+app.use('/api', rateLimit({ windowMs: 60_000, limit: 120 }));
+// failed password attempts are limited much more tightly
+app.use('/api', rateLimit({ windowMs: 60_000, limit: 10, skipSuccessfulRequests: true, requestWasSuccessful: (req, res) => res.statusCode !== 401 }));
 
 // First-run dashboard password setup. The password is scrypt-hashed on disk;
 // no Suga environment variable is required. Setup is permanently locked once created.
@@ -635,10 +538,11 @@ app.post('/api/settings', (req, res) => {
   if (phoneNumber && phoneNumber.length < 8) return res.status(400).json({ error: 'Enter the WhatsApp phone number with country code, digits only.' });
   if (groupJid && !/^[0-9-]+@g\.us$/.test(groupJid)) return res.status(400).json({ error: 'Group JID should look like 123456789-123456789@g.us.' });
   CONFIG.MC_HOST = host; CONFIG.MC_PORT = port; CONFIG.MC_VERSION = version; CONFIG.BOT_USERNAME = username;
+  const phoneChanged = phoneNumber !== CONFIG.WHATSAPP_PHONE_NUMBER;
   CONFIG.WHATSAPP_PHONE_NUMBER = phoneNumber; CONFIG.WHATSAPP_GROUP_JID = groupJid;
   try { saveSettings(); } catch (err) { return res.status(500).json({ error: 'Could not save settings: ' + err.message }); }
   // Existing Minecraft bots keep their own host/port; these values apply to new bots.
-  restartWhatsApp();
+  if (phoneChanged || waState !== 'connected') restartWhatsApp();
   res.json({ ok: true, message: 'Settings saved. WhatsApp is starting with the new settings.' });
 });
 
@@ -660,6 +564,7 @@ app.get('/api/bots', owner, (req, res) => {
 });
 
 app.post('/api/bots', owner, async (req, res) => {
+  if (!validAdminToken(req)) return res.status(401).json({ error: 'Unlock the dashboard with your password first.' });
   let { host, port, username, mode, target } = req.body || {};
   mode = ['human', 'pvp'].includes(mode) ? mode : 'still';
   target = String(target || '').trim();
@@ -684,6 +589,7 @@ app.post('/api/bots', owner, async (req, res) => {
 });
 
 app.delete('/api/bots/:id', owner, (req, res) => {
+  if (!validAdminToken(req)) return res.status(401).json({ error: 'Unlock the dashboard with your password first.' });
   const e = bots.get(req.params.id);
   if (!e || e.owner !== req.owner) return res.status(404).json({ error: 'Bot not found.' });
   stop(e);

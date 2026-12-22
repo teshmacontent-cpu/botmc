@@ -144,7 +144,7 @@
           const er = document.createElement('small'); er.textContent = b.lastError; info.append(er);
         }
         const stop = document.createElement('button'); stop.className = 'stop'; stop.textContent = 'Stop bot';
-        stop.onclick = async () => { await fetch('/api/bots/' + b.id, { method:'DELETE', headers:H }); refresh(); };
+        stop.onclick = async () => { const r = await fetch('/api/bots/' + b.id, { method:'DELETE', headers:{ ...H, ...adminHeaders() } }); if (!r.ok) $('msg').textContent = (await r.json()).error; refresh(); };
         el.append(info, stop); list.append(el);
       }
     } catch {}
@@ -152,7 +152,7 @@
 
   $('f').onsubmit = async e => {
     e.preventDefault(); $('msg').textContent = ''; $('go').disabled = true;
-    const r = await fetch('/api/bots', { method:'POST', headers:H, body:JSON.stringify({ host:$('host').value, port:$('port').value, mode:$('mode').value, target:$('target').value }) });
+    const r = await fetch('/api/bots', { method:'POST', headers:{ ...H, ...adminHeaders() }, body:JSON.stringify({ host:$('host').value, port:$('port').value, mode:$('mode').value, target:$('target').value }) });
     const d = await r.json();
     if (!r.ok) $('msg').textContent = d.error;
     $('go').disabled = false; refresh();
