@@ -271,14 +271,20 @@ let waPairingTimer = null;
 let waStarting = false;
 const waLogger = pino({ level: 'silent' });
 
+function whatsappPhoneConfigured() {
+  return CONFIG.WHATSAPP_PHONE_NUMBER.length >= 8;
+}
+
+function whatsappGroupConfigured() {
+  return /^[0-9-]+@g\.us$/.test(CONFIG.WHATSAPP_GROUP_JID) && !CONFIG.WHATSAPP_GROUP_JID.startsWith('YOUR_');
+}
+
 function whatsappConfigured() {
-  return CONFIG.WHATSAPP_GROUP_JID.endsWith('@g.us') &&
-    !CONFIG.WHATSAPP_GROUP_JID.startsWith('YOUR_') &&
-    CONFIG.WHATSAPP_PHONE_NUMBER.length >= 8;
+  return whatsappPhoneConfigured() && whatsappGroupConfigured();
 }
 
 async function notifyWhatsApp(message) {
-  if (!waSocket || waState !== 'connected' || !whatsappConfigured()) return;
+  if (!waSocket || waState !== 'connected' || !whatsappGroupConfigured()) return;
   try { await waSocket.sendMessage(CONFIG.WHATSAPP_GROUP_JID, { text: String(message).slice(0, 3500) }); }
   catch (err) { console.error('[WhatsApp] Notification failed:', err.message); }
 }
@@ -320,10 +326,10 @@ async function handleWhatsAppMessage(message) {
 }
 
 async function startWhatsApp() {
-  if (waStarting || !whatsappConfigured()) {
-    if (!whatsappConfigured()) {
+  if (waStarting || !whatsappPhoneConfigured()) {
+    if (!whatsappPhoneConfigured()) {
       waState = 'not_configured';
-      console.log('[WhatsApp] Configure WHATSAPP_GROUP_JID and WHATSAPP_PHONE_NUMBER to enable WhatsApp.');
+      console.log('[WhatsApp] Enter WHATSAPP_PHONE_NUMBER in the dashboard to pair WhatsApp. Select a group after linking.');
     }
     return;
   }
@@ -355,7 +361,7 @@ async function startWhatsApp() {
         waState = 'connected';
         waPairingCode = null;
         waLastError = null;
-        console.log('[WhatsApp] Connected. Group commands and notifications are active.');
+        console.log('[WhatsApp] Connected. Select a notification group in the dashboard to enable group commands and notifications.');
       } else if (connection === 'close') {
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         waSocket = null;
@@ -511,7 +517,7 @@ app.post('/api/settings', (req, res) => {
 // Pairing code is deliberately hidden unless the caller is authenticated with the dashboard password.
 app.get('/api/whatsapp/status', (req, res) => {
   if (!validAdminToken(req)) return res.status(401).json({ error: 'Invalid admin token.' });
-  res.json({ state: waState, pairingCode: waPairingCode, lastError: waLastError, configured: whatsappConfigured() });
+  res.json({ state: waState, pairingCode: waPairingCode, lastError: waLastError, configured: whatsappPhoneConfigured(), groupConfigured: whatsappGroupConfigured() });
 });
 
 const owner = (req, res, next) => {
