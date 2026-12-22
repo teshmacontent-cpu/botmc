@@ -85,10 +85,10 @@
     </div>
     <label>Bot username <input id="cfgUsername" maxlength="16" value="bsrealm" autocomplete="off"></label>
 
-    <div class="section-title">WhatsApp group</div>
+    <div class="section-title">WhatsApp connection and group</div>
     <label>WhatsApp phone number <input id="cfgPhone" type="tel" inputmode="numeric" placeholder="263771234567" autocomplete="off"></label>
-    <label>WhatsApp Group JID <input id="cfgGroup" placeholder="Select a group below or paste its JID" autocomplete="off"></label>
-    <button id="loadGroups" type="button">Load groups from linked WhatsApp</button>
+    <label>WhatsApp Group JID <input id="cfgGroup" placeholder="Choose a group after WhatsApp connects" autocomplete="off"></label>
+    <button id="loadGroups" type="button">Load my WhatsApp groups</button>
     <label id="groupSelectWrap" hidden>Choose your notification group
       <select id="groupSelect"><option value="">Select a group</option></select>
     </label>
@@ -96,7 +96,7 @@
     <div id="settingsMsg" class="wa-status" aria-live="polite"></div>
 
     <div class="section-title">WhatsApp pairing</div>
-    <p>After saving, check the status below. Your pairing code is private and only shown after the admin token is verified.</p>
+    <p>First enter your WhatsApp number with country code and save. You do not need a group JID yet. Get the pairing code below, link WhatsApp on this same phone using “Link with phone number”, then load your groups and choose one.</p>
     <button id="waCheck" type="button">Check WhatsApp status / show pairing code</button>
     <div id="waStatus" class="wa-status" aria-live="polite">Status not checked.</div>
     <code id="waCode" hidden></code>
@@ -224,6 +224,7 @@
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Could not save settings.');
       $('settingsMsg').textContent = d.message || 'Settings saved.';
+      if (payload.phoneNumber) setTimeout(checkWhatsApp, 1500);
       $('host').value = payload.host; $('port').value = payload.port;
     } catch (err) { $('settingsMsg').textContent = err.message; }
     finally { $('saveSettings').disabled = false; }
@@ -234,7 +235,7 @@
       const r = await fetch('/api/whatsapp/status', { headers: adminHeaders() });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Could not read WhatsApp status.');
-      $('waStatus').textContent = 'WhatsApp: ' + d.state + (d.lastError ? ' · ' + d.lastError : '') + (!d.configured ? ' · Save your phone number and group JID above.' : '');
+      $('waStatus').textContent = 'WhatsApp: ' + d.state + (d.lastError ? ' · ' + d.lastError : '') + (!d.configured ? ' · Enter your WhatsApp number and save settings first.' : '') + (d.state === 'connected' && !d.groupConfigured ? ' · WhatsApp is linked. Now load your groups and choose one.' : '');
       $('waCode').hidden = !d.pairingCode; $('waHelp').hidden = !d.pairingCode; $('waCode').textContent = d.pairingCode || '';
     } catch (err) { $('waCode').hidden = true; $('waHelp').hidden = true; $('waStatus').textContent = err.message; }
   }
