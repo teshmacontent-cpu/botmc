@@ -245,7 +245,8 @@
       const r = await fetch('/api/whatsapp/status', { headers: adminHeaders() });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Could not read WhatsApp status.');
-      $('waStatus').textContent = 'WhatsApp: ' + d.state + (d.lastError ? ' · ' + d.lastError : '') + (!d.configured ? ' · Enter your WhatsApp number and save settings first.' : '') + (d.state === 'connected' && !d.groupConfigured ? ' · WhatsApp is linked. Now load your groups and choose one.' : '');
+      const stateNames = { not_configured:'Not configured', connecting:'Connecting…', pairing_required:'Waiting for pairing', connected:'Connected', reconnecting:'Reconnecting…', logged_out:'Logged out — pair again', restarting:'Restarting…', error:'Connection error', disabled:'Disabled' };
+      $('waStatus').textContent = 'WhatsApp: ' + (stateNames[d.state] || d.state) + (d.lastError ? ' · ' + d.lastError : '') + (!d.configured ? ' · Enter your WhatsApp number and save settings first.' : '') + (d.state === 'connected' && !d.groupConfigured ? ' · WhatsApp is linked. Now load your groups and choose one.' : '');
       $('waCode').hidden = !d.pairingCode; $('waHelp').hidden = !d.pairingCode; $('waCode').textContent = d.pairingCode || '';
     } catch (err) { $('waCode').hidden = true; $('waHelp').hidden = true; $('waStatus').textContent = err.message; }
   }
