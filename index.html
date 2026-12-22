@@ -272,5 +272,47 @@
   fetch('/api/config').then(r => r.json()).then(c => { if (c.host) { $('host').value = c.host; $('cfgHost').value = c.host; } if (c.port) { $('port').value = c.port; $('cfgPort').value = c.port; } if (c.username) $('cfgUsername').value = c.username; }).catch(() => {});
   refresh(); setInterval(refresh, 5000);
 </script>
+<fieldset style="margin:16px 0">
+  <legend>Bot settings</legend>
+  <p>Unlock the dashboard first.</p>
+  <button type="button" id="cLoad">Load settings</button>
+  <div id="cBox"></div>
+  <label>Seconds between WhatsApp messages <input id="cGap" type="number" min="2" max="30"></label>
+  <label>Roam radius <input id="cRad" type="number" min="4" max="64"></label>
+  <label>Minecraft names allowed to command in game <input id="cMasters" placeholder="Steve, Alex"></label>
+  <button type="button" id="cSave" disabled>Save settings</button>
+  <button type="button" id="cPair">Get new pairing code</button>
+  <p id="cMsg"></p>
+</fieldset>
+<script>
+(() => {
+  const el = id => document.getElementById(id);
+  const call = async (url, body) => {
+    const r = await fetch(url, { method: body ? 'POST' : 'GET', headers: { 'content-type': 'application/json', ...adminHeaders() }, body: body && JSON.stringify(body) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error);
+    return j;
+  };
+  const show = d => {
+    el('cBox').replaceChildren(...Object.entries(d.opts).filter(([, v]) => typeof v === 'boolean').map(([k, v]) => {
+      const label = document.createElement('label'), box = document.createElement('input');
+      box.type = 'checkbox'; box.checked = v; box.dataset.k = k; box.style.width = 'auto';
+      label.append(box, ' ' + k);
+      return label;
+    }));
+    el('cGap').value = d.opts.gap; el('cRad').value = d.opts.radius; el('cMasters').value = d.masters.join(', ');
+    el('cSave').disabled = false;
+  };
+  const run = fn => async () => { try { el('cMsg').textContent = (await fn()) || ''; } catch (e) { el('cMsg').textContent = e.message; } };
+  el('cLoad').onclick = run(async () => show(await call('/api/control')));
+  el('cSave').onclick = run(async () => {
+    const opts = { gap: el('cGap').value, radius: el('cRad').value };
+    el('cBox').querySelectorAll('input').forEach(b => { opts[b.dataset.k] = b.checked; });
+    show(await call('/api/control', { opts, masters: el('cMasters').value.split(',') }));
+    return 'Saved.';
+  });
+  el('cPair').onclick = run(async () => (await call('/api/wa/pair', {})).message);
+})();
+</script>
 </body>
 </html>

@@ -10,7 +10,10 @@ const { startBehavior } = require('./behavior');
 const pino = require('pino');
 let baileys; // loaded on first use, so a library error can't take down the dashboard
 
-const explain = m => /unsupported.*version|protocol version/i.test(m)
+const explain = m => /SERVER_OFFLINE|version '-1'/.test(m)
+  ? 'The server is offline or asleep. Start it from your hosting panel.'
+  : /ECONNREFUSED/.test(m) ? `Nothing is listening on that port. Check it (usually 25565). (${m})`
+  : /unsupported.*version|protocol version/i.test(m)
   ? `Your server's Minecraft version is too new for this bot (max 26.1). Add ViaVersion + ViaBackwards to the server. (${m})`
   : /unverified_username|verify username/i.test(m)
     ? 'The server is in online mode. It must allow offline (cracked) players.' : m;
@@ -60,7 +63,7 @@ process.on('uncaughtException', err => console.error('Uncaught:', err && err.mes
 process.on('unhandledRejection', err => console.error('Unhandled:', err && err.message));
 
 const bots = new Map(); // id -> entry
-const control = require('./commands')({ bots, CONFIG, DATA_DIR, addBot, stop, save, saveSettings, send: m => notifyWhatsApp(m) });
+const control = require('./commands')({ bots, CONFIG, DATA_DIR, addBot, stop, save, saveSettings, send: (m, reply) => notifyWhatsApp(m, reply) });
 
 // ---------- safety: never let users aim bots at private/internal addresses ----------
 function isPrivate(ip) {
@@ -98,6 +101,9 @@ async function connect(e) {
   e.status = 'connecting';
   try {
     await assertPublic(e.host);
+    const info = await require('minecraft-protocol').ping({ host: e.host, port: e.port, closeTimeout: 10000 })
+      .catch(err => { if (err.code === 'ECONNREFUSED') throw err; return null; });
+    if (info?.version?.protocol < 0) throw new Error('SERVER_OFFLINE');
     if (e.stopped) return;
     e.bot = mineflayer.createBot({
       host: e.host,
@@ -248,11 +254,29 @@ function whatsappConfigured() {
   return whatsappPhoneConfigured() && whatsappGroupConfigured();
 }
 
-async function notifyWhatsApp(message) {
-  const sock = waSocket;
-  if (!sock || waState !== 'connected' || !whatsappGroupConfigured()) return;
-  try { await sock.sendMessage(CONFIG.WHATSAPP_GROUP_JID, { text: String(message).slice(0, 6000) }); }
-  catch (err) { console.error('[WhatsApp] Notification failed:', err.message); }
+const outbox = [], recent = new Map();
+let draining = false, pairWanted = false, pairBlockedUntil = 0;
+// every WhatsApp message goes through one slow queue; repeated alerts are dropped for 5 minutes
+async function notifyWhatsApp(message, isReply) {
+  const text = String(message).slice(0, 6000);
+  if (!isReply) {
+    if (control.opts.muteUntil > Date.now() || Date.now() - (recent.get(text) || 0) < 300000) return;
+    if (recent.size > 200) recent.clear();
+    recent.set(text, Date.now());
+  }
+  if (outbox.length >= 10) return;
+  outbox.push(text);
+  if (draining) return;
+  draining = true;
+  while (outbox.length) {
+    const next = outbox.shift();
+    if (waSocket && waState === 'connected' && whatsappGroupConfigured()) {
+      try { await waSocket.sendMessage(CONFIG.WHATSAPP_GROUP_JID, { text: next }); }
+      catch (err) { console.error('[WhatsApp] Send failed:', err.message); }
+      await new Promise(r => setTimeout(r, control.opts.gap * 1000));
+    }
+  }
+  draining = false;
 }
 
 const handleWhatsAppMessage = m => control.handle(m);
@@ -335,6 +359,7 @@ async function startWhatsApp() {
         console.log('[WhatsApp] Pairing code generated. Retrieve it from the authenticated dashboard.');
       } catch (err) {
         if (generation !== waGeneration || waSocket !== sock || closed) return;
+        if (/rate-overlimit|429/.test(err.message)) pairBlockedUntil = Date.now() + 3600000;
         waLastError = `Pairing code request failed: ${err.message}`;
         waState = 'error';
         console.error('[WhatsApp]', waLastError);
@@ -345,7 +370,7 @@ async function startWhatsApp() {
     sock.ev.on('connection.update', update => {
       if (generation !== waGeneration || waSocket !== sock) return;
       const { connection, lastDisconnect, qr } = update;
-      if (qr) requestPairingCode(); // a QR event means the server is ready to pair
+      if (qr && pairWanted) { pairWanted = false; requestPairingCode(); } // only when asked in the dashboard
       if (connection === 'open') {
         waState = 'connected';
         waPairingCode = null;
@@ -363,6 +388,7 @@ async function startWhatsApp() {
         waState = statusCode === DisconnectReason.loggedOut ? 'logged_out' : 'reconnecting';
         waLastError = `${errorMessage}${statusCode ? ` (code ${statusCode})` : ''}`;
         console.error('[WhatsApp] Connection closed:', waLastError);
+        if (!state.creds.account) { waState = 'not_paired'; return; } // never loop pairing attempts
         if (statusCode !== DisconnectReason.loggedOut) {
           waReconnectAttempts++;
           const delay = Math.min(5000 * (2 ** Math.min(waReconnectAttempts - 1, 4)), 60000);
@@ -442,7 +468,7 @@ app.set('trust proxy', 1);
 app.use(express.json({ limit: '2kb' }));
 
 // serve the page even if index.html was uploaded outside the public folder
-app.get('/version', (req, res) => res.send('bsrealm v13 running. Saving bots to: ' + DATA_FILE + (DATA_DIR === '.' ? ' (NOT persistent: add a volume)' : ' (persistent)')));
+app.get('/version', (req, res) => res.send('bsrealm v14 running. Saving bots to: ' + DATA_FILE + (DATA_DIR === '.' ? ' (NOT persistent: add a volume)' : ' (persistent)')));
 app.get('/api/config', (req, res) => res.json({ host: CONFIG.MC_HOST.startsWith('YOUR_') ? '' : CONFIG.MC_HOST, port: CONFIG.MC_PORT, username: CONFIG.BOT_USERNAME }));
 app.get('/', (req, res) => {
   const f = path.join(__dirname, 'index.html');
@@ -570,6 +596,17 @@ try {
   JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')).forEach((b, i) => setTimeout(() => addBot(b), i * 3000));
   console.log('Restoring saved bots from ' + DATA_FILE);
 } catch {}
+
+app.get('/api/control', (req, res) => validAdminToken(req) ? res.json(control.get()) : res.status(401).json({ error: 'Unlock the dashboard first.' }));
+app.post('/api/control', (req, res) => validAdminToken(req) ? res.json(control.set(req.body || {})) : res.status(401).json({ error: 'Unlock the dashboard first.' }));
+app.post('/api/wa/pair', (req, res) => {
+  if (!validAdminToken(req)) return res.status(401).json({ error: 'Unlock the dashboard first.' });
+  if (waState === 'connected') return res.json({ message: 'WhatsApp is already linked.' });
+  if (Date.now() < pairBlockedUntil) return res.json({ message: 'WhatsApp is rate-limiting you. Wait a few hours before trying again.' });
+  pairWanted = true;
+  restartWhatsApp();
+  res.json({ message: 'Requested. In about 15 seconds tap "Check WhatsApp status" to see the code.' });
+});
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log('Running on http://localhost:' + PORT);

@@ -4,8 +4,8 @@ const crypto = require('node:crypto');
 
 module.exports = ({ bots, CONFIG, DATA_DIR, addBot, stop, save, saveSettings, send }) => {
   const FILE = path.join(DATA_DIR, 'control.json');
-  const DEFAULTS = { wander: true, defend: true, autoeat: true, autoarmor: true, idlelook: true, sprint: true, parkour: true, joinalerts: true, deathalerts: true, healthalerts: true, chatrelay: false, greet: false, autoreconnect: true, radius: 16 };
-  const state = { admins: [], locked: false, last: null, opts: { ...DEFAULTS } };
+  const DEFAULTS = { wander: true, defend: true, autoeat: true, autoarmor: true, idlelook: true, sprint: true, parkour: true, joinalerts: true, deathalerts: true, healthalerts: true, chatrelay: false, greet: false, ingame: false, gap: 3, muteUntil: 0, autoreconnect: true, radius: 16 };
+  const state = { admins: [], masters: [], locked: false, last: null, opts: { ...DEFAULTS } };
   try { const s = JSON.parse(fs.readFileSync(FILE, 'utf8')); Object.assign(state, s, { opts: { ...DEFAULTS, ...s.opts } }); } catch {}
   const opts = state.opts, born = Date.now(), C = {};
   let pending = null;
@@ -195,11 +195,40 @@ module.exports = ({ bots, CONFIG, DATA_DIR, addBot, stop, save, saveSettings, se
   }
   add('toggle', 1, 'quiet', 'all alerts off', () => { for (const k of ['joinalerts', 'deathalerts', 'healthalerts', 'chatrelay']) opts[k] = false; persist(); return '🔕 Quiet'; });
 
+  admin('mute', '<minutes> silence alerts', ([m = 60]) => { opts.muteUntil = Date.now() + Math.min(Number(m) || 60, 1440) * 60000; persist(); return '🔇 Alerts muted'; });
+  admin('unmute', 'alerts back on', () => { opts.muteUntil = 0; persist(); return '🔔 Alerts on'; });
+
+  const get = () => ({ opts, masters: state.masters });
+  const set = body => {
+    for (const [k, v] of Object.entries(body.opts || {})) {
+      if (typeof DEFAULTS[k] === 'boolean') opts[k] = v === true;
+    }
+    const clamp = (v, lo, hi, old) => (Number(v) ? Math.min(hi, Math.max(lo, Number(v))) : old);
+    opts.radius = clamp(body.opts?.radius, 4, 64, opts.radius);
+    opts.gap = clamp(body.opts?.gap, 2, 30, opts.gap);
+    if (Array.isArray(body.masters)) state.masters = body.masters.map(x => String(x).trim().toLowerCase()).filter(x => /^\w{3,16}$/.test(x)).slice(0, 10);
+    persist();
+    return get();
+  };
+
   function attach(e) {
     const b = e.bot;
     const note = t => { e.events = [...(e.events || []).slice(-14), `${new Date().toISOString().slice(11, 19)} ${t}`]; };
     let queue = [], timer = null, warned = 0;
     note('joined the server');
+    let lastAsk = 0;
+    const ask = async (user, text) => {
+      if (!opts.ingame || user === e.username || !state.masters.includes(String(user).toLowerCase())) return;
+      const name = String(text).startsWith('!') && text.slice(1).trim();
+      const allowed = { come: [user], follow: [user], stay: [], free: [], pos: [], health: [], food: [], ping: [] };
+      if (!Object.hasOwn(allowed, name) || Date.now() - lastAsk < 2000) return;
+      lastAsk = Date.now();
+      let reply;
+      try { reply = await C[name].run(allowed[name], { level: 1 }); } catch (err) { reply = err.message; }
+      b.chat(`/msg ${user} ${reply}`.slice(0, 256));
+    };
+    b.on('chat', ask);
+    b.on('whisper', ask);
     b.on('messagestr', m => {
       e.chat = [...(e.chat || []).slice(-14), m];
       if (!opts.chatrelay) return;
@@ -215,6 +244,7 @@ module.exports = ({ bots, CONFIG, DATA_DIR, addBot, stop, save, saveSettings, se
     b.on('playerJoined', p => { if (opts.greet && p.username !== e.username && Date.now() - e.since > 5000) b.chat(`Welcome, ${p.username}!`); });
   }
 
+  const lastUse = new Map();
   async function handle({ key, message }) {
     const jid = key?.remoteJid;
     const m = message?.ephemeralMessage?.message || message || {};
@@ -226,13 +256,16 @@ module.exports = ({ bots, CONFIG, DATA_DIR, addBot, stop, save, saveSettings, se
     // fromMe is the linked phone itself, so that is the owner
     const level = key.fromMe ? 2 : [key.participant, key.participantAlt].some(j => j?.endsWith('@s.whatsapp.net') && state.admins.includes(num(j))) ? 1 : 0;
     if (state.locked && !level) return;
+    const who = key.participant || jid;
+    if (level < 2 && Date.now() - (lastUse.get(who) || 0) < 3000) return;
+    lastUse.set(who, Date.now());
     const c = Object.hasOwn(C, name) && C[name];
     let reply;
     try {
       reply = !c ? 'Unknown command. Send !help' : level < c.level ? `⛔ ${c.level === 2 ? 'Owner' : 'Admins'} only.` : await c.run(args, { jid, level });
     } catch (err) { reply = '❌ ' + err.message; }
-    await send(reply);
+    await send(reply, true);
   }
 
-  return { handle, attach, opts, commands: C };
+  return { handle, attach, get, set, opts, commands: C };
 };
