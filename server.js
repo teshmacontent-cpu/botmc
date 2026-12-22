@@ -101,8 +101,10 @@ async function connect(e) {
   e.status = 'connecting';
   try {
     await assertPublic(e.host);
-    const info = await require('minecraft-protocol').ping({ host: e.host, port: e.port, closeTimeout: 10000 })
-      .catch(err => { if (err.code === 'ECONNREFUSED') throw err; return null; });
+    const info = await Promise.race([
+      require('minecraft-protocol').ping({ host: e.host, port: e.port }).catch(err => { if (err.code === 'ECONNREFUSED') throw err; return null; }),
+      new Promise(r => setTimeout(r, 8000, null)),
+    ]);
     if (info?.version?.protocol < 0) throw new Error('SERVER_OFFLINE');
     if (e.stopped) return;
     e.bot = mineflayer.createBot({
@@ -198,6 +200,11 @@ async function connect(e) {
 function scheduleReconnect(e) {
   if (e.stopped) return;
   if (!control.opts.autoreconnect) { e.status = 'offline'; return; }
+  if (e.attempts >= 6) {
+    e.status = 'offline';
+    console.log('[MC] Gave up after 6 tries:', e.lastError);
+    return;
+  }
   e.status = 'reconnecting';
   e.attempts++;
   const delay = Math.min(5000 + e.attempts * 5000, 60000) + Math.random() * 3000; // 10s .. 60s
@@ -237,6 +244,7 @@ let waLastError = null;
 let waReconnectTimer = null;
 let waPairingTimer = null;
 let waStarting = false;
+let waLinked = false, pairAskedAt = 0;
 let waGeneration = 0;
 let waReconnectAttempts = 0;
 let waReconnectScheduled = false;
@@ -309,6 +317,7 @@ async function startWhatsApp() {
     const makeWASocket = typeof baileys.default === 'function' ? baileys.default : baileys.makeWASocket;
     fs.mkdirSync(CONFIG.WHATSAPP_AUTH_DIR, { recursive: true });
     let { state, saveCreds } = await useMultiFileAuthState(CONFIG.WHATSAPP_AUTH_DIR);
+    waLinked = !!state.creds.account;
     // a half-finished pairing gets treated as a login and rejected, so start it clean
     if (state.creds.me && !state.creds.account) {
       fs.rmSync(path.join(CONFIG.WHATSAPP_AUTH_DIR, 'creds.json'), { force: true });
@@ -468,7 +477,7 @@ app.set('trust proxy', 1);
 app.use(express.json({ limit: '2kb' }));
 
 // serve the page even if index.html was uploaded outside the public folder
-app.get('/version', (req, res) => res.send('bsrealm v14 running. Saving bots to: ' + DATA_FILE + (DATA_DIR === '.' ? ' (NOT persistent: add a volume)' : ' (persistent)')));
+app.get('/version', (req, res) => res.send('bsrealm v15 running. Saving bots to: ' + DATA_FILE + (DATA_DIR === '.' ? ' (NOT persistent: add a volume)' : ' (persistent)')));
 app.get('/api/config', (req, res) => res.json({ host: CONFIG.MC_HOST.startsWith('YOUR_') ? '' : CONFIG.MC_HOST, port: CONFIG.MC_PORT, username: CONFIG.BOT_USERNAME }));
 app.get('/', (req, res) => {
   const f = path.join(__dirname, 'index.html');
@@ -543,6 +552,11 @@ app.post('/api/settings', (req, res) => {
 
 // Pairing code is deliberately hidden unless the caller is authenticated with the dashboard password.
 app.get('/api/whatsapp/status', (req, res) => {
+  // the status button asks for a code: at most one request every 3 minutes
+  if (validAdminToken(req) && !waLinked && waState !== 'connected' && !waPairingCode && whatsappPhoneConfigured()) {
+    if (Date.now() < pairBlockedUntil) waLastError = 'WhatsApp rate-limit: wait a few hours, then try again.';
+    else if (Date.now() - pairAskedAt > 180000) { pairAskedAt = Date.now(); pairWanted = true; restartWhatsApp(); }
+  }
   if (!validAdminToken(req)) return res.status(401).json({ error: 'Invalid admin token.' });
   res.json({ state: waState, pairingCode: waPairingCode, lastError: waLastError, configured: whatsappPhoneConfigured(), groupConfigured: whatsappGroupConfigured() });
 });
@@ -599,15 +613,6 @@ try {
 
 app.get('/api/control', (req, res) => validAdminToken(req) ? res.json(control.get()) : res.status(401).json({ error: 'Unlock the dashboard first.' }));
 app.post('/api/control', (req, res) => validAdminToken(req) ? res.json(control.set(req.body || {})) : res.status(401).json({ error: 'Unlock the dashboard first.' }));
-app.post('/api/wa/pair', (req, res) => {
-  if (!validAdminToken(req)) return res.status(401).json({ error: 'Unlock the dashboard first.' });
-  if (waState === 'connected') return res.json({ message: 'WhatsApp is already linked.' });
-  if (Date.now() < pairBlockedUntil) return res.json({ message: 'WhatsApp is rate-limiting you. Wait a few hours before trying again.' });
-  pairWanted = true;
-  restartWhatsApp();
-  res.json({ message: 'Requested. In about 15 seconds tap "Check WhatsApp status" to see the code.' });
-});
-
 app.listen(PORT, '0.0.0.0', () => {
   console.log('Running on http://localhost:' + PORT);
   startWhatsApp();
