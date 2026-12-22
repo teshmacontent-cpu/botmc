@@ -107,8 +107,18 @@
 </main>
 
 <script>
+  function makeOwnerToken() {
+    const c = globalThis.crypto;
+    if (c && typeof c.randomUUID === 'function') return c.randomUUID() + c.randomUUID().slice(0, 8);
+    if (c && typeof c.getRandomValues === 'function') {
+      const bytes = new Uint8Array(24); c.getRandomValues(bytes);
+      return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+    }
+    // Compatibility fallback for browsers without Web Crypto.
+    return 'owner-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+  }
   let token = localStorage.getItem('owner');
-  if (!token) { token = crypto.randomUUID() + crypto.randomUUID().slice(0, 8); localStorage.setItem('owner', token); }
+  if (!token) { token = makeOwnerToken(); localStorage.setItem('owner', token); }
   const H = { 'Content-Type': 'application/json', 'x-owner': token };
   const $ = id => document.getElementById(id);
   $('mode').addEventListener('change', () => {
