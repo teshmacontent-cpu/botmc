@@ -6,14 +6,14 @@ Combined Mineflayer dashboard and WhatsApp group companion bot.
 
 1. Install Node.js 18.17 or newer.
 2. Run `npm install` and `npm start`.
-3. In your hosting environment, set `(no admin environment variable needed)` to a long private password. This protects the dashboard's private settings, WhatsApp pairing code, and group list. Keep it secret.
-4. Open the web dashboard on your phone. Enter that admin token, tap **Load saved settings** if needed, fill in the Minecraft server IP/port/version/bot username and WhatsApp phone number, then tap **Save all settings**.
-5. Once WhatsApp is connected, tap **Load groups from linked WhatsApp**, choose the destination group, and save settings again if you changed it.
-6. Tap **Check WhatsApp status / show pairing code**. On your phone, open WhatsApp → Linked devices → Link a device → Link with phone number, then enter the pairing code.
+3. Open the web dashboard on your phone and create a private dashboard password the first time you visit. No Suga admin-token environment variable is required.
+4. Unlock the dashboard, enter the Minecraft server IP/port/version/bot username and WhatsApp phone number (country code + number, digits only), then tap **Save all settings**. You can leave the group JID blank until WhatsApp is linked.
+5. Tap **Check WhatsApp status / show pairing code**. On your phone, open WhatsApp → Linked devices → Link a device → Link with phone number, then enter the code shown in the dashboard.
+6. Once WhatsApp is connected, tap **Load my WhatsApp groups**, choose the destination group, and save settings again.
 
 Settings are stored in `settings.json` under `DATA_DIR`. Baileys credentials are stored in `auth_info_baileys` (or `WHATSAPP_AUTH_DIR`). Mount `DATA_DIR` to persistent storage on your host so settings, bot records, and the WhatsApp session survive restarts.
 
-The admin token remains a hosting environment secret; all Minecraft and WhatsApp connection settings can be entered in the dashboard.
+The dashboard password is created on first launch and stored as a scrypt hash in persistent app storage. All Minecraft and WhatsApp connection settings can be entered in the dashboard.
 
 
 ### First-time dashboard password

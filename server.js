@@ -275,6 +275,9 @@ let waLastError = null;
 let waReconnectTimer = null;
 let waPairingTimer = null;
 let waStarting = false;
+let waGeneration = 0;
+let waReconnectAttempts = 0;
+let waReconnectScheduled = false;
 const waLogger = pino({ level: 'silent' });
 
 function whatsappPhoneConfigured() {
@@ -290,8 +293,9 @@ function whatsappConfigured() {
 }
 
 async function notifyWhatsApp(message) {
-  if (!waSocket || waState !== 'connected' || !whatsappGroupConfigured()) return;
-  try { await waSocket.sendMessage(CONFIG.WHATSAPP_GROUP_JID, { text: String(message).slice(0, 3500) }); }
+  const sock = waSocket;
+  if (!sock || waState !== 'connected' || !whatsappGroupConfigured()) return;
+  try { await sock.sendMessage(CONFIG.WHATSAPP_GROUP_JID, { text: String(message).slice(0, 3500) }); }
   catch (err) { console.error('[WhatsApp] Notification failed:', err.message); }
 }
 
@@ -331,86 +335,148 @@ async function handleWhatsAppMessage(message) {
   }
 }
 
+function scheduleWhatsAppReconnect(generation, delay) {
+  if (generation !== waGeneration || waReconnectScheduled || !whatsappPhoneConfigured()) return;
+  waReconnectScheduled = true;
+  clearTimeout(waReconnectTimer);
+  waReconnectTimer = setTimeout(() => {
+    if (generation !== waGeneration) return;
+    waReconnectScheduled = false;
+    startWhatsApp();
+  }, delay);
+}
+
 async function startWhatsApp() {
-  if (waStarting || !whatsappPhoneConfigured()) {
-    if (!whatsappPhoneConfigured()) {
-      waState = 'not_configured';
-      console.log('[WhatsApp] Enter WHATSAPP_PHONE_NUMBER in the dashboard to pair WhatsApp. Select a group after linking.');
-    }
+  if (!whatsappPhoneConfigured()) {
+    waState = 'not_configured';
     return;
   }
+  // A live socket owns the connection. Never create a second one while it exists.
+  if (waStarting || waSocket) return;
   waStarting = true;
+  const generation = waGeneration;
   clearTimeout(waReconnectTimer);
+  waReconnectScheduled = false;
   try {
     fs.mkdirSync(CONFIG.WHATSAPP_AUTH_DIR, { recursive: true });
     const { state, saveCreds } = await useMultiFileAuthState(CONFIG.WHATSAPP_AUTH_DIR);
+    if (generation !== waGeneration) return;
+
     const sock = makeWASocket({
       auth: state,
       logger: waLogger,
       printQRInTerminal: false,
       markOnlineOnConnect: false,
       syncFullHistory: false,
+      connectTimeoutMs: 60000,
+      defaultQueryTimeoutMs: 60000,
+      keepAliveIntervalMs: 25000,
     });
     waSocket = sock;
-    waState = state.creds.registered ? 'connecting' : 'pairing_required';
+    waState = state.creds.registered ? 'connecting' : 'connecting';
+    waLastError = null;
+    waPairingCode = null;
+    let closed = false;
+    let pairingRequested = false;
+
     sock.ev.on('creds.update', saveCreds);
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
-      if (type !== 'notify') return;
+      if (generation !== waGeneration || waSocket !== sock || type !== 'notify') return;
       for (const message of messages) {
         try { await handleWhatsAppMessage(message); }
         catch (err) { console.error('[WhatsApp] Command error:', err.message); }
       }
     });
+
+    // Pairing codes are requested once per socket, after Baileys has begun connecting.
+    const requestPairingCode = async () => {
+      if (pairingRequested || state.creds.registered || generation !== waGeneration || waSocket !== sock || closed) return;
+      pairingRequested = true;
+      try {
+        const code = await sock.requestPairingCode(CONFIG.WHATSAPP_PHONE_NUMBER);
+        if (generation !== waGeneration || waSocket !== sock || closed) return;
+        waPairingCode = String(code).replace(/\s+/g, '');
+        waState = 'pairing_required';
+        console.log('[WhatsApp] Pairing code generated. Retrieve it from the authenticated dashboard.');
+      } catch (err) {
+        if (generation !== waGeneration || waSocket !== sock || closed) return;
+        waLastError = `Pairing code request failed: ${err.message}`;
+        waState = 'error';
+        console.error('[WhatsApp]', waLastError);
+        // Do not spin up another socket immediately; allow the current close/reconnect flow to settle.
+      }
+    };
+
     sock.ev.on('connection.update', update => {
+      if (generation !== waGeneration || waSocket !== sock) return;
       const { connection, lastDisconnect } = update;
-      if (connection === 'open') {
+      if (connection === 'connecting') {
+        if (!state.creds.registered && !pairingRequested && !waPairingTimer) {
+          waPairingTimer = setTimeout(() => {
+            waPairingTimer = null;
+            requestPairingCode();
+          }, 5000);
+        }
+      } else if (connection === 'open') {
+        clearTimeout(waPairingTimer);
+        waPairingTimer = null;
         waState = 'connected';
         waPairingCode = null;
         waLastError = null;
+        waReconnectAttempts = 0;
         console.log('[WhatsApp] Connected. Select a notification group in the dashboard to enable group commands and notifications.');
-      } else if (connection === 'close') {
+      } else if (connection === 'close' && !closed) {
+        closed = true;
+        clearTimeout(waPairingTimer);
+        waPairingTimer = null;
         const statusCode = lastDisconnect?.error?.output?.statusCode;
-        waSocket = null;
+        const errorMessage = lastDisconnect?.error?.message || 'Connection closed without an error message';
+        if (waSocket === sock) waSocket = null;
+        waPairingCode = null;
         waState = statusCode === DisconnectReason.loggedOut ? 'logged_out' : 'reconnecting';
-        waLastError = lastDisconnect?.error?.message || `Connection closed (${statusCode || 'unknown'})`;
-        console.error('[WhatsApp]', waLastError);
+        waLastError = `${errorMessage}${statusCode ? ` (code ${statusCode})` : ''}`;
+        console.error('[WhatsApp] Connection closed:', waLastError);
         if (statusCode !== DisconnectReason.loggedOut) {
-          clearTimeout(waReconnectTimer);
-          waReconnectTimer = setTimeout(() => { waStarting = false; startWhatsApp(); }, 5000);
+          waReconnectAttempts++;
+          const delay = Math.min(5000 * (2 ** Math.min(waReconnectAttempts - 1, 4)), 60000);
+          scheduleWhatsAppReconnect(generation, delay);
         } else {
-          console.error('[WhatsApp] Session logged out. Remove/re-pair the auth session to link again.');
-          waStarting = false;
+          waState = 'logged_out';
+          console.error('[WhatsApp] Session logged out. Re-pair from the dashboard; existing credentials were preserved.');
         }
       }
     });
-
-    if (!state.creds.registered) {
-      clearTimeout(waPairingTimer);
-      waPairingTimer = setTimeout(async () => {
-        if (waSocket !== sock || state.creds.registered) return;
-        try {
-          const code = await sock.requestPairingCode(CONFIG.WHATSAPP_PHONE_NUMBER);
-          waPairingCode = code;
-          waState = 'pairing_required';
-          console.log('\n========================================');
-          console.log('[WhatsApp] PAIRING CODE: ' + code);
-          console.log('[WhatsApp] On your phone: WhatsApp → Linked devices → Link a device → Link with phone number');
-          console.log('========================================\n');
-        } catch (err) {
-          waLastError = err.message;
-          console.error('[WhatsApp] Could not generate pairing code:', err.message);
-        }
-      }, 4000);
-    }
   } catch (err) {
-    waState = 'error';
-    waLastError = err.message;
-    console.error('[WhatsApp] Startup failed:', err.message);
-    clearTimeout(waReconnectTimer);
-    waReconnectTimer = setTimeout(() => { waStarting = false; startWhatsApp(); }, 10000);
+    if (generation === waGeneration) {
+      waState = 'error';
+      waLastError = err.message;
+      console.error('[WhatsApp] Startup failed:', err.message);
+      waReconnectAttempts++;
+      scheduleWhatsAppReconnect(generation, Math.min(5000 * (2 ** Math.min(waReconnectAttempts - 1, 4)), 60000));
+    }
   } finally {
-    waStarting = false;
+    if (generation === waGeneration) waStarting = false;
   }
+}
+
+function restartWhatsApp() {
+  // Invalidate all callbacks from the previous socket before closing it.
+  waGeneration++;
+  clearTimeout(waReconnectTimer);
+  clearTimeout(waPairingTimer);
+  waReconnectTimer = null;
+  waPairingTimer = null;
+  waReconnectScheduled = false;
+  waPairingCode = null;
+  waLastError = null;
+  const oldSocket = waSocket;
+  waSocket = null;
+  waState = 'restarting';
+  if (oldSocket) {
+    try { oldSocket.end(new Error('WhatsApp settings changed')); } catch {}
+  }
+  waStarting = false;
+  setTimeout(() => startWhatsApp(), 1200);
 }
 
 function validAdminToken(req) {
@@ -512,11 +578,7 @@ app.post('/api/settings', (req, res) => {
   CONFIG.WHATSAPP_PHONE_NUMBER = phoneNumber; CONFIG.WHATSAPP_GROUP_JID = groupJid;
   try { saveSettings(); } catch (err) { return res.status(500).json({ error: 'Could not save settings: ' + err.message }); }
   // Existing Minecraft bots keep their own host/port; these values apply to new bots.
-  if (waSocket) { try { waSocket.end(new Error('Dashboard settings changed')); } catch {} }
-  waSocket = null; waPairingCode = null; waState = 'restarting';
-  clearTimeout(waReconnectTimer);
-  waStarting = false;
-  setTimeout(() => startWhatsApp(), 1000);
+  restartWhatsApp();
   res.json({ ok: true, message: 'Settings saved. WhatsApp is starting with the new settings.' });
 });
 
