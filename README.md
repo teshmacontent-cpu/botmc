@@ -18,3 +18,8 @@ The dashboard password is created on first launch and stored as a scrypt hash in
 
 ### First-time dashboard password
 Open the dashboard and create a password (12+ characters). It is stored as a scrypt hash in `admin_auth.json` under the persistent data directory. No admin token or Suga environment variable is required. Keep the `/data` volume persistent; losing it removes the saved password, settings, and WhatsApp session.
+
+
+### WhatsApp 405 handshake fix
+
+BSRealm uses the pinned Baileys 7.0.0-rc14 build and resolves the live WhatsApp Web client revision with `fetchLatestWaWebVersion()` before creating a WhatsApp socket. This avoids repeatedly advertising a stale bundled client revision that WhatsApp may reject with HTTP 405. The resolved version is logged at startup.

@@ -13,7 +13,7 @@ if (typeof globalThis.crypto === 'undefined' || typeof globalThis.crypto.randomB
 }
 const path = require('path');
 const pino = require('pino');
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestWaWebVersion, Browsers } = require('@whiskeysockets/baileys');
 
 // ---------- configuration: set these values as environment variables on Suga Cloud ----------
 // Minecraft hosts/ports are still entered per bot in the dashboard; these are defaults/documentation.
@@ -168,6 +168,7 @@ async function connect(e) {
     clearInterval(e.afk);
     clearInterval(e.afk2);
     clearTimeout(e.behave);
+    clearMovement(e);
     clearTimeout(e.stable);
     clearTimeout(e.watchdog);
     e.bot = null;
@@ -176,61 +177,105 @@ async function connect(e) {
 }
 
 // ---------- player-like behavior and opt-in PvP ----------
+// Keep movement commands short and mutually exclusive. Overlapping key timers
+// previously allowed stale callbacks to release newer movement commands.
+function clearMovement(e) {
+  if (e.controlTimers) {
+    for (const timer of e.controlTimers.values()) clearTimeout(timer);
+    e.controlTimers.clear();
+  }
+  const b = e.bot;
+  if (b) {
+    for (const key of ['forward', 'back', 'left', 'right', 'jump', 'sprint', 'sneak']) {
+      try { b.setControlState(key, false); } catch {}
+    }
+  }
+}
+
+function holdMovement(e, key, ms) {
+  const b = e.bot;
+  if (!b || e.stopped) return;
+  e.controlTimers ||= new Map();
+  const previous = e.controlTimers.get(key);
+  if (previous) clearTimeout(previous);
+  try { b.setControlState(key, true); } catch { return; }
+  const timer = setTimeout(() => {
+    try { if (e.bot === b) b.setControlState(key, false); } catch {}
+    e.controlTimers?.delete(key);
+  }, ms);
+  e.controlTimers.set(key, timer);
+}
+
+// Only walk into a space that is clear at feet/head height and has a solid
+// block underneath. This avoids walking into walls and stepping off ledges.
+function hasSafeStep(b) {
+  if (!b?.entity?.position) return false;
+  const pos = b.entity.position;
+  const yaw = b.entity.yaw || 0;
+  const dx = -Math.sin(yaw) * 0.8;
+  const dz = Math.cos(yaw) * 0.8;
+  const x = Math.floor(pos.x + dx);
+  const z = Math.floor(pos.z + dz);
+  const y = Math.floor(pos.y);
+  const feet = b.blockAt({ x, y, z });
+  const head = b.blockAt({ x, y: y + 1, z });
+  const floor = b.blockAt({ x, y: y - 1, z });
+  return !!feet && !!head && !!floor &&
+    feet.boundingBox !== 'block' && head.boundingBox !== 'block' &&
+    floor.boundingBox === 'block';
+}
+
 function humanStep(e) {
   const b = e.bot;
   if (!b || e.stopped || e.mode === 'still' || !b.entity) return;
-  const hold = (key, ms) => {
-    try { b.setControlState(key, true); } catch {}
-    const timer = setTimeout(() => { try { b.setControlState(key, false); } catch {} }, ms);
-    e.controlTimers ||= new Set();
-    e.controlTimers.add(timer);
-  };
+  clearMovement(e);
 
   try {
+    // Do not issue movement while airborne, during a respawn, or before the
+    // server has completed the player's spawn state.
+    if (b.entity.onGround === false) {
+      e.behave = setTimeout(() => humanStep(e), 900);
+      return;
+    }
+
     if (e.mode === 'pvp') {
-      // Only attack the exact username selected by the bot owner.
       const target = Object.values(b.players).find(p =>
         p.username && p.username.toLowerCase() === (e.target || '').toLowerCase() && p.entity);
-      if (target && target.entity) {
+      if (target?.entity) {
         const distance = b.entity.position.distanceTo(target.entity.position);
         Promise.resolve(b.lookAt(target.entity.position.offset(0, 1.2, 0), true)).catch(() => {});
-        if (distance > 3.2) {
-          hold('sprint', 900);
-          hold('forward', Math.min(900, Math.max(250, distance * 100)));
-        } else {
-          try { b.setControlState('sprint', false); } catch {}
+        if (distance > 3.2 && hasSafeStep(b)) {
+          holdMovement(e, 'forward', Math.min(450, Math.max(180, distance * 45)));
+        } else if (distance <= 3.2) {
           try { b.attack(target.entity); } catch {}
-          if (Math.random() < 0.35) hold('jump', 180);
-          if (Math.random() < 0.2) hold('sneak', 250);
         }
       } else {
-        Promise.resolve(b.look(b.entity.yaw + (Math.random() - 0.5) * 1.5, (Math.random() - 0.5) * 0.3)).catch(() => {});
+        Promise.resolve(b.look(b.entity.yaw + (Math.random() - 0.5) * 1.2, 0)).catch(() => {});
       }
     } else {
       const r = Math.random();
-      if (r < 0.22) {
-        Promise.resolve(b.look(b.entity.yaw + (Math.random() - 0.5) * 2.8, (Math.random() - 0.5) * 0.55)).catch(() => {});
-      } else if (r < 0.52) {
+      if (r < 0.28) {
+        Promise.resolve(b.look(b.entity.yaw + (Math.random() - 0.5) * 2.4, 0)).catch(() => {});
+      } else if (r < 0.76) {
         const home = e.home || (e.home = b.entity.position.clone());
-        const far = b.entity.position.distanceTo(home) > 9;
-        const aim = far ? b.lookAt(home.offset(0, 1.4, 0), false) : b.look(b.entity.yaw + (Math.random() - 0.5) * 2.2, 0);
-        Promise.resolve(aim).catch(() => {}).then(() => hold('forward', 650 + Math.random() * 1500));
-      } else if (r < 0.68) {
-        hold('sprint', 1200);
-        hold('forward', 700 + Math.random() * 1100);
-      } else if (r < 0.79) {
-        hold('sneak', 700 + Math.random() * 1300);
-        hold('forward', 300 + Math.random() * 500);
-      } else if (r < 0.9) {
-        hold('jump', 180);
-      } else if (r < 0.96) {
+        const distanceHome = b.entity.position.distanceTo(home);
+        if (distanceHome > 8) {
+          Promise.resolve(b.lookAt(home.offset(0, 1.2, 0), false)).catch(() => {});
+        } else {
+          Promise.resolve(b.look(b.entity.yaw + (Math.random() - 0.5) * 1.4, 0)).catch(() => {});
+        }
+        if (hasSafeStep(b)) holdMovement(e, 'forward', 350 + Math.random() * 650);
+      } else if (r < 0.88) {
         try { b.swingArm('right'); } catch {}
       } else {
         try { b.setQuickBarSlot(Math.floor(Math.random() * 9)); } catch {}
       }
     }
-  } catch {}
-  e.behave = setTimeout(() => humanStep(e), 1800 + Math.random() * 5200);
+  } catch (err) {
+    e.lastError = `Movement paused: ${err.message}`;
+    clearMovement(e);
+  }
+  e.behave = setTimeout(() => humanStep(e), 2200 + Math.random() * 3500);
 }
 
 function scheduleReconnect(e) {
@@ -247,7 +292,7 @@ function stop(e) {
   clearInterval(e.afk);
   clearInterval(e.afk2);
   clearTimeout(e.behave);
-  if (e.controlTimers) for (const t of e.controlTimers) clearTimeout(t);
+  clearMovement(e);
   clearTimeout(e.stable);
   clearTimeout(e.watchdog);
   try { e.bot && e.bot.quit(); } catch {}
@@ -362,8 +407,23 @@ async function startWhatsApp() {
     const { state, saveCreds } = await useMultiFileAuthState(CONFIG.WHATSAPP_AUTH_DIR);
     if (generation !== waGeneration) return;
 
+    // WhatsApp periodically rejects Baileys' bundled Web client revision with HTTP 405.
+    // Resolve the live WhatsApp Web revision for each new socket instead of using
+    // the stale revision bundled in older Baileys releases.
+    if (typeof fetchLatestWaWebVersion !== 'function') {
+      throw new Error('This Baileys build does not provide fetchLatestWaWebVersion; install the pinned supported version.');
+    }
+    const waWeb = await fetchLatestWaWebVersion();
+    if (generation !== waGeneration) return;
+    if (!waWeb || !Array.isArray(waWeb.version) || waWeb.version.length !== 3) {
+      throw new Error('Could not resolve a valid live WhatsApp Web version.');
+    }
+    console.log(`[WhatsApp] Using live WhatsApp Web version ${waWeb.version.join('.')}.`);
+
     const sock = makeWASocket({
       auth: state,
+      version: waWeb.version,
+      browser: Browsers.macOS('Chrome'),
       logger: waLogger,
       printQRInTerminal: false,
       markOnlineOnConnect: false,
@@ -510,13 +570,13 @@ function createInitialAdminPassword(password) {
 const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '2kb' }));
-app.use(express.static(path.join(__dirname, 'public')));
+
 // serve the page even if index.html was uploaded outside the public folder
 app.get('/version', (req, res) => res.send('bsrealm v11 running. Saving bots to: ' + DATA_FILE + (DATA_DIR === '.' ? ' (NOT persistent: add a volume)' : ' (persistent)')));
 app.get('/api/config', (req, res) => res.json({ host: CONFIG.MC_HOST.startsWith('YOUR_') ? '' : CONFIG.MC_HOST, port: CONFIG.MC_PORT, username: CONFIG.BOT_USERNAME }));
 app.get('/', (req, res) => {
-  const f = [path.join(__dirname, 'public', 'index.html'), path.join(__dirname, 'index.html')].find(fs.existsSync);
-  if (!f) return res.status(500).send('index.html is missing. Upload the public folder (with index.html inside) next to server.js.');
+  const f = path.join(__dirname, 'index.html');
+  if (!fs.existsSync(f)) return res.status(500).send('index.html is missing. Upload it beside server.js.');
   res.sendFile(f);
 });
 app.use('/api', rateLimit({ windowMs: 60_000, limit: 30 }));
